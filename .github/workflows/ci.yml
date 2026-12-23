@@ -1,0 +1,52 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  webui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: axclogo/AxcUIKit-TypeScript
+          path: AxcUIKit-TypeScript
+      - uses: actions/checkout@v4
+        with:
+          repository: axclogo/AxcDecisionEngine
+          path: AxcDecisionEngine
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: taiki-e/install-action@wasm-pack
+      - name: Build local UIKit
+        working-directory: AxcUIKit-TypeScript
+        run: npm ci && npm run build
+      - name: Build local decision engine
+        working-directory: AxcDecisionEngine
+        run: |
+          make wasm
+          python -m pip install maturin
+          maturin build --release --manifest-path crates/axc-decision-engine-python/Cargo.toml --interpreter python3.11 --out dist/wheels
+      - run: npm ci --install-links --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run test:coverage
+      - run: npm run build
+      - run: npm run build:app
+      - name: Test reference host
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install AxcDecisionEngine/dist/wheels/*.whl
+          .venv/bin/python -m pip install -r server/requirements-test.txt
+          npm run test:server
+      - run: npx playwright install chromium
+      - run: npm run test:browser
+      - run: npm run test:package

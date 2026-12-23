@@ -1,0 +1,14 @@
+[
+  { "name": "host.fields.list", "method": "GET", "path": "/host/fields", "success": 200, "errors": [422] },
+  { "name": "host.fields.create", "method": "POST", "path": "/host/fields", "success": 201, "errors": [409, 422] },
+  { "name": "host.fields.get", "method": "GET", "path": "/host/fields/{code}", "success": 200, "errors": [404] },
+  { "name": "host.fields.update", "method": "PUT", "path": "/host/fields/{code}", "success": 200, "errors": [404, 422] },
+  { "name": "host.fields.delete", "method": "DELETE", "path": "/host/fields/{code}", "success": 204, "errors": [404, 409] },
+  { "name": "host.events.list", "method": "GET", "path": "/host/events", "success": 200, "errors": [422] },
+  { "name": "host.events.create", "method": "POST", "path": "/host/events", "success": 201, "errors": [409, 422] },
+  { "name": "host.events.get", "method": "GET", "path": "/host/events/{code}", "success": 200, "errors": [404] },
+  { "name": "host.events.update", "method": "PUT", "path": "/host/events/{code}", "success": 200, "errors": [404, 422] },
+  { "name": "host.events.delete", "method": "DELETE", "path": "/host/events/{code}", "success": 204, "errors": [404, 409] },
+  { "name": "demo.ingest", "method": "POST", "path": "/demo/ingest", "success": 200, "errors": [422] },
+  { "name": "strategies.hits", "method": "GET", "path": "/strategies/{code}/hits", "success": 200, "errors": [404, 422] }
+]

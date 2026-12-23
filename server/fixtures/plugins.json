@@ -1,0 +1,26 @@
+{
+  "ai": {
+    "text": "固定 AI 插件答复（参考宿主，不调用真实模型）",
+    "score": 85,
+    "matched": true
+  },
+  "model": {
+    "prediction": 1,
+    "score": 85,
+    "matched": true
+  },
+  "script": {
+    "value": 0,
+    "score": 85,
+    "matched": true
+  },
+  "javascript": {
+    "value": 0,
+    "score": 85,
+    "matched": true
+  },
+  "http": {
+    "statusCode": 200,
+    "body": { "score": 85, "matched": true }
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "variables": [
+    {
+      "version": 1,
+      "code": "order_count_30d",
+      "name": "30天下单次数",
+      "description": "按用户统计近期订单量",
+      "kind": "aggregate",
+      "spec": {
+        "events": ["order"],
+        "precondition": null,
+        "groupBy": ["user"],
+        "function": "count",
+        "window": { "type": "near", "count": 30, "unit": "day" },
+        "maxLag": { "count": 3, "unit": "day" }
+      }
+    },
+    {
+      "version": 1,
+      "code": "order_amount_half",
+      "name": "订单金额趋势",
+      "description": "近30天前后半段金额变化",
+      "kind": "trend",
+      "spec": {
+        "scope": {
+          "events": ["order"],
+          "precondition": null,
+          "groupBy": ["user"],
+          "function": "sum",
+          "target": "amount"
+        },
+        "algorithm": "half",
+        "range": { "count": 30, "unit": "day" },
+        "interval": { "count": 1, "unit": "day" },
+        "thresholds": { "up": 20, "down": 20 },
+        "minTotal": 100,
+        "maxLag": { "count": 2, "unit": "hour" }
+      }
+    },
+    {
+      "version": 1,
+      "code": "risk_score",
+      "name": "风险评分",
+      "description": "规则模型风险评分",
+      "kind": "lookup",
+      "spec": {
+        "provider": "risk",
+        "config": { "model": "rules" },
+        "key": "user",
+        "onMissing": { "mode": "default", "value": 0 }
+      }
+    }
+  ],
+  "strategies": [
+    {
+      "code": "high_value_order",
+      "name": "高价值订单",
+      "description": "金额超过1000进入人工审核",
+      "event": "order",
+      "status": "draft",
+      "priority": 10,
+      "mode": "normal",
+      "condition": {
+        "combinator": "and",
+        "not": false,
+        "rules": [{ "field": "amount", "operator": ">=", "value": 1000 }]
+      },
+      "plugin": null,
+      "outputs": { "labels": ["high_value"], "decision": "PENDING", "interrupt": true },
+      "branches": null,
+      "else": null,
+      "frequency": { "key": "user", "window": { "count": 1, "unit": "day" } },
+      "pluginCall": null
+    },
+    {
+      "code": "order_received",
+      "name": "订单接收",
+      "description": "其他订单正常通过",
+      "event": "order",
+      "status": "draft",
+      "priority": 100,
+      "mode": "normal",
+      "condition": {
+        "combinator": "and",
+        "not": false,
+        "rules": [{ "field": "amount", "operator": ">=", "value": 0 }]
+      },
+      "plugin": null,
+      "outputs": { "labels": ["order_received"], "decision": "PASS", "interrupt": false },
+      "branches": null,
+      "else": null,
+      "frequency": null,
+      "pluginCall": null
+    }
+  ]
+}

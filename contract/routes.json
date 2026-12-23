@@ -1,0 +1,21 @@
+[
+  { "name": "catalog", "method": "GET", "path": "/catalog", "success": 200, "errors": [422] },
+  { "name": "variables.list", "method": "GET", "path": "/variables", "success": 200, "errors": [422] },
+  { "name": "variables.definitions", "method": "GET", "path": "/variables/_definitions", "success": 200, "errors": [503] },
+  { "name": "variables.create", "method": "POST", "path": "/variables", "success": 201, "errors": [409, 422] },
+  { "name": "variables.get", "method": "GET", "path": "/variables/{code}", "success": 200, "errors": [404] },
+  { "name": "variables.update", "method": "PUT", "path": "/variables/{code}", "success": 200, "errors": [404, 422] },
+  { "name": "variables.delete", "method": "DELETE", "path": "/variables/{code}", "success": 204, "errors": [404, 409] },
+  { "name": "variables.scriptTests", "method": "POST", "path": "/variables/_script-tests", "success": 200, "errors": [422] },
+  { "name": "variables.log", "method": "GET", "path": "/variables/{code}/log", "success": 200, "errors": [404] },
+  { "name": "strategies.list", "method": "GET", "path": "/strategies", "success": 200, "errors": [422] },
+  { "name": "strategies.create", "method": "POST", "path": "/strategies", "success": 201, "errors": [409, 422] },
+  { "name": "strategies.get", "method": "GET", "path": "/strategies/{code}", "success": 200, "errors": [404] },
+  { "name": "strategies.update", "method": "PUT", "path": "/strategies/{code}", "success": 200, "errors": [404, 422] },
+  { "name": "strategies.status", "method": "PUT", "path": "/strategies/{code}/status", "success": 200, "errors": [404, 409, 422] },
+  { "name": "strategies.priority", "method": "PUT", "path": "/strategies/{code}/priority", "success": 200, "errors": [404, 422] },
+  { "name": "strategies.delete", "method": "DELETE", "path": "/strategies/{code}", "success": 204, "errors": [404, 409] },
+  { "name": "simulation", "method": "POST", "path": "/simulation", "success": 200, "errors": [422] },
+  { "name": "trace.events", "method": "GET", "path": "/trace/events", "success": 200, "errors": [422] },
+  { "name": "trace.detail", "method": "GET", "path": "/trace/events/{eventId}", "success": 200, "errors": [404] }
+]

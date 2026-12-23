@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>Decision Workbench · Browser Fixture</title>
+  </head>
+  <body>
+    <script>
+      // Match the Demo's default dark theme before React/Semi UI mounts.
+      const storedTheme = localStorage.getItem('axc-decision-theme');
+      const dark = storedTheme === 'dark' || (storedTheme !== 'light' && storedTheme !== 'system') || (storedTheme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+      if (dark) document.body.setAttribute('theme-mode', 'dark');
+    </script>
+    <div id="root"></div>
+    <output id="fixture-engine-status" hidden></output>
+    <script type="module" src="/app/fixture-main.tsx"></script>
+  </body>
+</html>
