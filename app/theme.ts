@@ -27,11 +27,9 @@ query.addEventListener('change', apply);
 export function setThemePreference(next: ThemePreference) {
   preference = next;
   try {
-    if (next === 'system') window.localStorage.removeItem(storageKey);
-    else window.localStorage.setItem(storageKey, next);
+    window.localStorage.setItem(storageKey, next);
   } catch { /* Theme still applies for this session when storage is unavailable. / 存储不可用时主题仍在当前会话生效。 */ }
   apply();
 }
 function subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); }
 export function useThemePreference() { return useSyncExternalStore(subscribe, () => preference); }
-export function useResolvedTheme() { return useSyncExternalStore(subscribe, resolve); }

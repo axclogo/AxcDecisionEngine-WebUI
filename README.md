@@ -37,17 +37,16 @@ npm run demo
 npm install --install-links
 ```
 
-要求 Node.js >= 22.18.0。`--install-links` 用于正确打包本地目录依赖，避免 UIKit 解析到另一份 React。同级 `AxcUIKit-TypeScript` 需处于 `0.15.0` 对应版本；若仓库已前进，请先切到匹配版本再安装。
+要求 Node.js >= 22.18.0。`--install-links` 用于正确打包本地目录依赖，避免 UIKit 解析到另一份 React。同级 `AxcUIKit-TypeScript` 需处于 `0.16.0` 对应版本；若仓库已前进，请先切到匹配版本再安装。
 
 ### 2. 启动 Demo
 
-需要 Python 3.9+：
+需要 Python 3.9+，依赖用 [uv](https://docs.astral.sh/uv/) 安装：
 
 ```sh
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install ../AxcDecisionEngine/dist/wheels/axc_decision_engine-1.0.0-*.whl
-python -m pip install -r server/requirements.txt
+uv venv .venv --python 3.13
+uv pip install --python .venv/bin/python ../AxcDecisionEngine/dist/wheels/axc_decision_engine-1.0.0-*.whl
+uv pip install --python .venv/bin/python -r server/requirements.txt
 npm run demo
 ```
 
@@ -79,9 +78,18 @@ import { VariablesPage } from '@axclogo/decision-workbench/variables';
 import '@axclogo/decision-workbench/styles.css';
 ```
 
-宿主必须先初始化与后端同版本的引擎，显式适配 `PROTOCOL_VERSION` / `PROTOCOL_CONSTANTS`，再注入 `DecisionProvider`，将 client 的 base 指向宿主 API。完整示例与引擎适配说明见 [API 文档](docs/API.zh-CN.md#9-sdk-嵌入与运行)。
+宿主负责初始化与后端同版本的引擎（`@axclogo/decision-engine` 是 peer 依赖，SDK 的协议类型直接来自它的 `/protocol`），用 `adaptDecisionEngine(engineModule)` 校验导出与协议版本后注入 `DecisionProvider`；语言包与主题由宿主的 Semi `LocaleProvider` / 主题提供；插件策略需要宿主 `initEval` 后传入 `pluginEvaluator={createPluginEvaluator(evalModule)}`，不传则插件选项禁用。字段或事件变更后调用 `useRefreshCatalog()` 刷新目录。网关包了一层外壳（如 `{ code, msg, data }`）时只需给 `createHttpClient` 传 `decode`；自定义 client 只需实现所嵌页面用到的方法（`clientRequirements`）。peerDependencies：`react`、`react-dom`、`@douyinfe/semi-ui`、`@douyinfe/semi-icons`、`@axclogo/decision-engine`、`@axclogo/uikit`、`@tanstack/react-query`、`@codemirror/*`，`@axclogo/eval` 可选。完整示例见 [API 文档](docs/API.zh-CN.md#9-sdk-嵌入与运行) 与 `examples/embed.tsx`。
 
-Provider 会检查引擎导出、协议版本与宿主目录；失败时显示内联错误和重试入口，不用空结果或伪造结果冒充引擎。正式 Demo 使用真实 WASM；`tests/mock-engine.ts` 仅用于内存浏览器验收，不进入发布包。
+`adaptDecisionEngine` 检查引擎导出与协议版本，Provider 再比较宿主目录的协议版本并校验目录；失败时显示内联错误和重试入口，不用空结果或伪造结果冒充引擎。
+
+### SDK 内部结构
+
+- **协议类型**：引擎拥有的类型一律取自 `@axclogo/decision-engine/protocol`；SDK 只补充宿主目录、宿主 HTTP 记录等引擎不拥有的部分。
+- **引擎会话**（`src/core/session.ts`）：页面访问引擎的唯一入口。会话绑定引擎、已校验的宿主目录与变量定义，返回结果或问题，不向页面抛异常。
+- **引擎未公开的规则**（`src/core/engine-rules.ts`）：唯一的临时副本，每一条都有对照真实引擎的测试，并登记在 [引擎接口请求](docs/ENGINE-REQUESTS.md) 中，引擎公开后删除。
+- **数据获取**：全部经 React Query；放弃的请求离开其查询键，由 React Query 取消 HTTP。
+- **问题路径**：问题在不同坐标系之间的移动只经过 `src/core/issues.ts`。
+- **边界测试**（`tests/boundaries.test.tsx`）在源码层面检查以上规则，以及 Demo 只通过包入口使用 SDK。
 
 ## 文档
 
@@ -89,6 +97,7 @@ Provider 会检查引擎导出、协议版本与宿主目录；失败时显示�
 | --- | --- |
 | [Demo 使用指南](docs/DEMO.zh-CN.md) | 完整操作流程、实时计算模拟边界、持久化验证与生产替换点 |
 | [宿主 HTTP API](docs/API.zh-CN.md) | 完整路由、请求/响应、错误 envelope |
+| [引擎接口请求](docs/ENGINE-REQUESTS.md) | SDK 暂存的引擎规则副本，以及需要引擎公开的接口 |
 | `server/` | FastAPI + SQLite 参考宿主源码 |
 
 ## 验证
@@ -103,30 +112,40 @@ npm run test:browser
 npm run test:package
 ```
 
-单元测试覆盖核心协议、Client、Provider 与导航逻辑，并用 WebUI 自持的契约用例验证真实 WASM 的依赖、趋势、脚本测试和完整决策执行；Playwright 使用真实 WASM + UIKit 验证交互；装包检查在空项目安装 tarball 与 peers，并构建全部子路径。运行服务端测试前安装 `server/requirements-test.txt`。CI 需要同版本、可构建的 `AxcUIKit-TypeScript` 与 `AxcDecisionEngine` 源码。
+所有测试都使用真实引擎（node WASM），没有引擎替身：单元与组件测试覆盖核心模块、Client、Provider 与页面，并逐条对照引擎验证 SDK 暂存的规则副本；Playwright 每次启动全新的参考宿主（FastAPI + SQLite + Python 引擎），在浏览器中走完 Demo 的完整链路；装包检查在空项目安装 tarball 与 peers，并构建全部子路径。运行服务端测试前执行 `uv pip install --python .venv/bin/python -r server/requirements-test.txt`。CI 需要同版本、可构建的 `AxcUIKit-TypeScript` 与 `AxcDecisionEngine` 源码。
 
 ## 当前限制
 
-- 当前联调版本为 `@axclogo/decision-engine@1.0.0` 与 `@axclogo/uikit@0.15.0`，发布前需确认版本一致。
-- 引擎 peer 为 optional，因为 SDK 只接收宿主注入的实例；缺少已初始化引擎时无法启动。
-- 参考宿主不含鉴权、真实累计/趋势计算方、真实取值方、真实插件或 AI 模型调用。
+- 当前联调版本为 `@axclogo/decision-engine@1.0.0`、`@axclogo/uikit@0.16.0` 与 `@axclogo/eval@0.6.0`，发布前需确认版本一致。
+- SDK 只接收宿主注入的已初始化引擎；缺少引擎时 Provider 显示错误，不会启动页面。
+- 引擎尚未公开的少量规则由 SDK 与参考宿主各暂存一份副本，清单与引擎侧需求见 [引擎接口请求](docs/ENGINE-REQUESTS.md)。
+- 参考宿主不含鉴权、真实累计/趋势计算方、真实取值方、真实插件或 AI 模型调用。频控标记由实时接入写入并跨请求生效；模拟试跑读取频控状态但不消耗。
 - 实时接入使用轻量模拟：逐条处理请求，不提供消息队列、窗口状态、Exactly-once、背压或故障恢复。
 - 模拟变量与插件结果是 fixture，不代表真实业务数据；生产替换点见 [Demo 使用指南](docs/DEMO.zh-CN.md#5-生产替换点)。
 
 ## 目录
 
 ```text
-app/                    # Demo 入口、完整链路页面与导航
+src/
+  core/                 # 协议类型、引擎会话、引擎规则副本、问题路径、编辑逻辑（无 React）
+  components/           # 页面共用的表单与展示组件
+  variables/ strategies/ simulation.tsx trace.tsx   # 页面
+app/                    # Demo 宿主：只通过包入口使用 SDK
 server/
   app.py                # FastAPI 路由与错误 envelope
-  service.py            # 保存门禁、影响面、模拟与回溯用例
-  store.py              # SQLite 存储
-  demo_runtime.py       # 轻量实时变量状态模拟
+  service.py            # 组合根：存储、宿主目录、引擎门禁与各资源服务
+  catalog.py variables.py strategies.py decisions.py  # 按资源划分的用例
+  gate.py               # 引擎门禁：校验、测试、依赖影响面、并发写检查
+  engine_rules.py       # 引擎未公开规则的宿主侧副本
+  protocol.py           # 错误、问题、时间与请求截止
+  store.py              # SQLite 存储（含频控标记）
+  demo_runtime.py       # 轻量实时变量状态
   engine.py             # Python 引擎延迟导入
   script_runtime.py     # QuickJS 运行时
   fixtures/host.json    # 宿主目录种子
   fixtures/demo.json    # 首次启动的已验证变量与策略
   fixtures/plugins.json # 固定插件答复
 docs/API.zh-CN.md       # 完整 HTTP 协议
+docs/ENGINE-REQUESTS.md # 需要引擎公开的接口
 docs/DEMO.zh-CN.md      # 完整链路操作指南
 ```

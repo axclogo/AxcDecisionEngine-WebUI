@@ -8,3 +8,7 @@ test-results/
 *.tgz
 .env
 .DS_Store
+server/*.sqlite3
+server/*.sqlite3-*
+__pycache__/
+*.py[cod]

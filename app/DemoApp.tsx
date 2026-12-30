@@ -1,23 +1,24 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Banner, Radio, RadioGroup, Tag, Typography } from '@douyinfe/semi-ui';
 import { IconBranch, IconComponent, IconDesktop, IconHistory, IconLayers, IconList, IconMoon, IconPlay, IconRefresh, IconSearch, IconSun } from '@douyinfe/semi-icons';
-import { DecisionProvider, NavProvider, useDecision } from '../src/provider';
-import type { DecisionClient } from '../src/core/client';
-import type { DecisionEngine } from '../src/core/protocol';
-import type { DecisionNav } from '../src/nav';
-import { VariablesPage } from '../src/variables';
-import { StrategiesPage } from '../src/strategies';
-import { SimulationPage } from '../src/simulation';
-import { TraceEventsPage } from '../src/trace';
-import { createFixtureClient } from '../tests/fixture-client';
-import { demoHost } from '../tests/host-seed';
-import { mockEngine } from '../tests/mock-engine';
-import { createFixtureDemoApi } from '../tests/fixture-demo-api';
+import { LocaleProvider } from '@douyinfe/semi-ui';
+import zhCN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
+import type { PluginEvaluator } from '@axclogo/uikit/decision-plugins';
+import type { DecisionClient, DecisionEngine } from '@axclogo/decision-workbench';
+import { NavProvider, type DecisionNav } from '@axclogo/decision-workbench/nav';
+import { DecisionProvider, useDecision } from '@axclogo/decision-workbench/provider';
+import { VariablesPage } from '@axclogo/decision-workbench/variables';
+import { StrategiesPage } from '@axclogo/decision-workbench/strategies';
+import { SimulationPage } from '@axclogo/decision-workbench/simulation';
+import { TraceEventsPage } from '@axclogo/decision-workbench/trace';
 import { createHttpDemoApi, type DemoApi } from './demo-api';
-import { EventsPage, FieldsPage, RealtimePage, StrategyHitsPage } from './demo-pages';
-import { setThemePreference, useResolvedTheme, useThemePreference, type ThemePreference } from './theme';
+import { EventsPage, FieldsPage } from './catalog-pages';
+import { RealtimePage, StrategyHitsPage } from './decision-pages';
+import { setThemePreference, useThemePreference, type ThemePreference } from './theme';
 
 type Page = 'fields' | 'events' | 'variables' | 'strategies' | 'hits' | 'realtime' | 'simulation' | 'trace';
+/** Pages rendered by an SDK subpath entry; the others belong to the Demo host. */
+const SDK_PAGES = new Set<Page>(['variables', 'strategies', 'simulation', 'trace']);
 const pages: Page[] = ['fields', 'events', 'variables', 'strategies', 'hits', 'realtime', 'simulation', 'trace'];
 const pageMeta: Record<Page, { label: string; title: string; description: string; icon: ReactNode }> = {
   fields: { label: '字段管理', title: '字段管理', description: '维护事件字段与类型，字段目录由 SQLite 持久化并供变量、策略和实时接入共同使用。', icon: <IconComponent /> },
@@ -34,28 +35,17 @@ const themeChoices: Array<{ value: ThemePreference; label: string; icon: ReactNo
   { value: 'system', label: '跟随系统', icon: <IconDesktop aria-hidden /> },
   { value: 'dark', label: '深色', icon: <IconMoon aria-hidden /> },
 ];
-const liveDemoApi = createHttpDemoApi();
-const fixtureHost = demoHost();
-const fixtureClient = createFixtureClient({ host: fixtureHost });
-const fixtureDemoApi = createFixtureDemoApi(fixtureHost, fixtureClient);
+const demoApi = createHttpDemoApi();
 
 function pageFromHash(): Page {
   const hash = window.location.hash.slice(1);
   return pages.find(page => page === hash) ?? 'variables';
 }
 
-export function DemoWorkbench({ client, engine }: { client: DecisionClient; engine: DecisionEngine }) {
-  const theme = useResolvedTheme();
-  const [catalogRevision, setCatalogRevision] = useState(0);
-  return <DecisionProvider key={catalogRevision} client={client} engine={engine} theme={theme}><DemoApp mode="live" api={liveDemoApi} onCatalogChanged={() => setCatalogRevision(value => value + 1)} /></DecisionProvider>;
+/** The Demo: the reference host's real engine, plugin evaluator and HTTP API. */
+export function DemoWorkbench({ client, engine, pluginEvaluator, api = demoApi }: { client: DecisionClient; engine: DecisionEngine; pluginEvaluator?: PluginEvaluator; api?: DemoApi }) {
+  return <LocaleProvider locale={zhCN}><DecisionProvider client={client} engine={engine} pluginEvaluator={pluginEvaluator}><DemoApp api={api} client={client} /></DecisionProvider></LocaleProvider>;
 }
-
-export function FixtureDemoRoot() {
-  const theme = useResolvedTheme();
-  const [catalogRevision, setCatalogRevision] = useState(0);
-  return <DecisionProvider key={catalogRevision} client={fixtureClient} engine={mockEngine} theme={theme}><DemoApp mode="fixture" api={fixtureDemoApi} onCatalogChanged={() => setCatalogRevision(value => value + 1)} /></DecisionProvider>;
-}
-
 function ThemeSwitch() {
   const current = useThemePreference();
   return <RadioGroup type="button" aria-label="颜色主题" value={current} onChange={event => setThemePreference(event.target.value as ThemePreference)}>
@@ -63,27 +53,26 @@ function ThemeSwitch() {
   </RadioGroup>;
 }
 
-function DemoApp({ mode, api, onCatalogChanged }: { mode: 'live' | 'fixture'; api: DemoApi; onCatalogChanged: () => void }) {
-  const { host } = useDecision();
+/** The Demo shell: navigation between the SDK pages and the Demo host's own pages. */
+export function DemoApp({ api, client }: { api: DemoApi; client: DecisionClient }) {
+  const { host } = useDecision().session;
   const [page, setPage] = useState<Page>(pageFromHash);
   const [variableCode, setVariableCode] = useState<string>();
   const [strategyCode, setStrategyCode] = useState<string>();
-  const [eventCode, setEventCode] = useState<string>();
   const [eventId, setEventId] = useState<string>();
   const go = (next: Page) => {
     setPage(next);
+    if (next !== 'trace') setEventId(undefined);
     if (window.location.hash !== `#${next}`) window.location.hash = next;
   };
   useEffect(() => {
-    const navigate = () => setPage(pageFromHash());
+    const navigate = () => { const next = pageFromHash(); setPage(next); if (next !== 'trace') setEventId(undefined); };
     window.addEventListener('hashchange', navigate);
     return () => window.removeEventListener('hashchange', navigate);
   }, []);
   const navigation: DecisionNav = useMemo(() => ({
     variable: code => { setVariableCode(code); go('variables'); },
     strategy: code => { setStrategyCode(code); go('strategies'); },
-    simulation: code => { setEventCode(code); go('simulation'); },
-    trace: id => { setEventId(id); go('trace'); },
   }), []);
   const meta = pageMeta[page];
   useEffect(() => { document.title = `${meta.label} · Decision Workbench`; }, [meta.label]);
@@ -99,20 +88,20 @@ function DemoApp({ mode, api, onCatalogChanged }: { mode: 'live' | 'fixture'; ap
       </aside>
       <main className="gallery-main">
         <header className="gallery-intro">
-          <div className="gallery-intro-top"><Tag color="indigo">@axclogo/decision-workbench/{page}</Tag><ThemeSwitch /></div>
+          <div className="gallery-intro-top"><Tag color="indigo">{SDK_PAGES.has(page) ? `@axclogo/decision-workbench/${page}` : 'Demo 宿主页面'}</Tag><ThemeSwitch /></div>
           <Typography.Title heading={2}>{meta.title}</Typography.Title>
           <Typography.Paragraph type="tertiary">{meta.description}</Typography.Paragraph>
-          <div className="gallery-intro-notice"><Banner type="warning" fullMode={false} bordered closeIcon={null} description={<><strong>仅用于 Demo：</strong>{mode === 'live' ? '已连接本地 FastAPI 参考宿主与真实决策引擎 WASM，数据保存在 SQLite；脚本测试和模拟试跑由宿主执行。' : '使用内存数据与显式 mock 引擎，仅用于组件测试；刷新页面后重置。'}</>} /></div>
+          <div className="gallery-intro-notice"><Banner type="warning" fullMode={false} bordered closeIcon={null} description={<><strong>仅用于 Demo：</strong>已连接本地 FastAPI 参考宿主与真实决策引擎 WASM，数据保存在 SQLite；脚本测试和模拟试跑由宿主执行。</>} /></div>
         </header>
         <div className="gallery-preview" key={page}>
-          {page === 'fields' && <FieldsPage api={api} onCatalogChanged={onCatalogChanged} />}
-          {page === 'events' && <EventsPage api={api} onCatalogChanged={onCatalogChanged} />}
-          {page === 'variables' && <VariablesPage code={variableCode} presentation="overlay" />}
-          {page === 'strategies' && <StrategiesPage code={strategyCode} presentation="overlay" />}
-          {page === 'hits' && <StrategyHitsPage api={api} />}
-          {page === 'realtime' && <RealtimePage api={api} />}
-          {page === 'simulation' && <SimulationPage eventCode={eventCode} />}
-          {page === 'trace' && <TraceEventsPage initialEventId={eventId} presentation="overlay" />}
+          {page === 'fields' && <FieldsPage api={api} />}
+          {page === 'events' && <EventsPage api={api} />}
+          {page === 'variables' && <VariablesPage code={variableCode} />}
+          {page === 'strategies' && <StrategiesPage code={strategyCode} />}
+          {page === 'hits' && <StrategyHitsPage api={api} client={client} />}
+          {page === 'realtime' && <RealtimePage api={api} onOpenTrace={id => { setEventId(id); go('trace'); }} />}
+          {page === 'simulation' && <SimulationPage />}
+          {page === 'trace' && <TraceEventsPage eventId={eventId} />}
         </div>
         <footer className="demo-footer">Providers: {Object.keys(host.providers).join(', ')} · 决策等级：{host.decisionLevels.map(level => level.id).join(' / ')}</footer>
       </main>

@@ -1,13 +1,14 @@
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { createHttpDemoApi, DemoApiError, type DemoEventDefinition, type DemoFieldDefinition } from '../app/demo-api';
+import { createHttpDemoApi, type DemoEventDefinition, type DemoFieldDefinition } from '../app/demo-api';
+import { HttpError } from '../src/client';
 import type { TraceDetail } from '../src/core';
 
 const field: DemoFieldDefinition = { code: 'a/b', label: '字段', dataType: 'string' };
 const event: DemoEventDefinition = { code: 'order', label: '下单', fields: ['a/b'] };
 const detail: TraceDetail = {
-  eventCode: 'order', eventId: 'sim-1', eventRecord: { amount: 1680 },
+  eventCode: 'order', eventId: 'evt-1', source: 'live', eventRecord: { amount: 1680 },
   result: { protocolVersion: 1, setVersion: '1', eventCode: 'order', eventId: 'sim-1', decidedAt: '2026-02-01T00:00:00Z', hit: true, decision: 'REVIEW', labels: ['HIGH_VALUE'], incomplete: false, strategies: [], variables: [], frequencyMarks: [] },
   strategies: [], variables: [],
 };
@@ -41,18 +42,16 @@ describe('createHttpDemoApi MSW contract', () => {
   it('covers every field and event method, path, body, and 204 response', async () => {
     const api = createHttpDemoApi('/api/');
     expect((await api.fields.list()).items).toEqual([field]);
-    expect(await api.fields.get('a/b')).toEqual(field);
     expect(await api.fields.create(field)).toEqual(field);
     expect(await api.fields.update('a/b', field)).toEqual(field);
     await expect(api.fields.remove('a/b')).resolves.toBeUndefined();
     expect((await api.events.list()).items).toEqual([event]);
-    expect(await api.events.get('order')).toEqual(event);
     expect(await api.events.create(event)).toEqual(event);
     expect(await api.events.update('order', event)).toEqual(event);
     await expect(api.events.remove('order')).resolves.toBeUndefined();
     expect(calls.map(({ method, url }) => [method, url])).toEqual([
-      ['GET', '/api/host/fields'], ['GET', '/api/host/fields/a/b'], ['POST', '/api/host/fields'], ['PUT', '/api/host/fields/a%2Fb'], ['DELETE', '/api/host/fields/a/b'],
-      ['GET', '/api/host/events'], ['GET', '/api/host/events/order'], ['POST', '/api/host/events'], ['PUT', '/api/host/events/order'], ['DELETE', '/api/host/events/order'],
+      ['GET', '/api/host/fields'], ['POST', '/api/host/fields'], ['PUT', '/api/host/fields/a%2Fb'], ['DELETE', '/api/host/fields/a/b'],
+      ['GET', '/api/host/events'], ['POST', '/api/host/events'], ['PUT', '/api/host/events/order'], ['DELETE', '/api/host/events/order'],
     ]);
     expect(calls.filter(call => call.method === 'POST' || call.method === 'PUT').map(call => call.body)).toEqual([field, field, event, event]);
   });
@@ -71,15 +70,15 @@ describe('createHttpDemoApi MSW contract', () => {
   it('preserves error envelopes, issues, and non-JSON failures', async () => {
     server.use(
       http.post('/api/host/fields', () => HttpResponse.json({ error: '编码重复', issues: [{ code: 'duplicate', path: ['code'], params: { value: field.code } }] }, { status: 409 })),
-      http.get('/api/host/events/missing', () => HttpResponse.json({ error: '事件不存在' }, { status: 404 })),
+      http.delete('/api/host/events/missing', () => HttpResponse.json({ error: '事件不存在' }, { status: 404 })),
       http.get('/api/strategies/broken/hits', () => new HttpResponse('bad gateway', { status: 502 })),
     );
     const api = createHttpDemoApi();
     const failure = await api.fields.create(field).catch(error => error);
-    expect(failure).toBeInstanceOf(DemoApiError);
+    expect(failure).toBeInstanceOf(HttpError);
     expect(failure).toMatchObject({ status: 409, message: '编码重复', issues: [{ code: 'duplicate', path: ['code'], params: { value: 'a/b' } }] });
-    await expect(api.events.get('missing')).rejects.toMatchObject({ status: 404, message: '事件不存在' });
-    await expect(api.hits('broken', { page: 1, pageSize: 20 })).rejects.toThrow('Request failed (502)');
+    await expect(api.events.remove('missing')).rejects.toMatchObject({ status: 404, message: '事件不存在' });
+    await expect(api.hits('broken', { page: 1, pageSize: 20 })).rejects.toMatchObject({ status: 502, message: 'HTTP 502' });
   });
 
   it('forwards AbortSignal and propagates fetch aborts', async () => {

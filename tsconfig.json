@@ -12,7 +12,15 @@
     "baseUrl": ".",
     "paths": {
       "@axclogo/decision-workbench": ["src/index.ts"],
-      "@axclogo/decision-workbench/*": ["src/*"]
+      "@axclogo/decision-workbench/provider": ["src/provider.tsx"],
+      "@axclogo/decision-workbench/variables": ["src/variables.ts"],
+      "@axclogo/decision-workbench/strategies": ["src/strategies.ts"],
+      "@axclogo/decision-workbench/simulation": ["src/simulation.tsx"],
+      "@axclogo/decision-workbench/trace": ["src/trace.tsx"],
+      "@axclogo/decision-workbench/client": ["src/client.ts"],
+      "@axclogo/decision-workbench/core": ["src/core.ts"],
+      "@axclogo/decision-workbench/nav": ["src/nav.tsx"],
+      "@axclogo/decision-workbench/styles.css": ["src/styles.css"]
     },
     "isolatedModules": true,
     "noEmit": true,

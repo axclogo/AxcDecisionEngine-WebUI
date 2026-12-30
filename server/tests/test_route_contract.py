@@ -5,12 +5,14 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from server.engine import EngineUnavailable
-from server.service import DecisionService, issue, rfc3339
+from server import catalog, decisions, protocol, strategies, variables
+from server.protocol import issue, rfc3339
+from server.service import DecisionService
 from server.store import Store
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +36,15 @@ def strategy(code):
     return value
 
 
+
+@contextmanager
+def writes_through(side_effect):
+    """Runs `side_effect` where every resource asks for its write timeout, i.e. right before it writes."""
+    with ExitStack() as stack:
+        for module in (catalog, decisions, strategies, variables):
+            stack.enter_context(patch.object(module, "write_timeout", side_effect=side_effect))
+        yield
+
 class RouteContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -47,8 +58,8 @@ class RouteContractTest(unittest.TestCase):
 
     def setUp(self):
         self.service = DecisionService(Store(":memory:"))
-        self.addCleanup(self.service.store.close)
         self.service.initialize()
+        self.addCleanup(self.service.store.close)
         self.service_patch = patch.object(self.app_module, "service", self.service)
         self.service_patch.start()
         self.client = TestClient(self.app_module.app, raise_server_exceptions=False)
@@ -97,11 +108,13 @@ class RouteContractTest(unittest.TestCase):
             "variables.log": ("GET", None, None),
             "strategies.list": ("GET", None, None),
             "strategies.create": ("POST", strategy("contract_created_strategy"), None),
+            "strategies.definitions": ("GET", None, {"event": "order"}),
             "strategies.get": ("GET", None, None),
             "strategies.update": ("PUT", self.strategy, None),
             "strategies.status": ("PUT", {"status": "online"}, None),
             "strategies.priority": ("PUT", {"priority": 11}, None),
             "strategies.delete": ("DELETE", None, None),
+            "strategies.log": ("GET", None, None),
             "simulation": ("POST", json.loads(self.simulation.request.content), None),
             "trace.events": ("GET", None, self.trace_query),
             "trace.detail": ("GET", None, None),
@@ -117,7 +130,7 @@ class RouteContractTest(unittest.TestCase):
         return self.client.request(method, "/api" + path, **kwargs)
 
     def test_every_contract_route_exists_and_returns_its_success_status(self):
-        self.assertEqual(len(ROUTES), 19)
+        self.assertEqual(len(ROUTES), 21)
         actual = {(method, route.path) for route in self.app_module.app.routes
                   for method in getattr(route, "methods", ())}
         for route in ROUTES:
@@ -125,6 +138,15 @@ class RouteContractTest(unittest.TestCase):
                 self.assertIn((route["method"], "/api" + route["path"]), actual)
                 response = self.request_for(route)
                 self.assertEqual(response.status_code, route["success"], response.text)
+
+    def test_strategy_definitions_return_complete_strategies_for_one_event(self):
+        everything = self.client.get("/api/strategies/_definitions").json()
+        orders = self.client.get("/api/strategies/_definitions", params={"event": "order"}).json()
+        self.assertTrue(orders and all(item["event"] == "order" for item in orders))
+        self.assertEqual(orders, [item for item in everything if item["event"] == "order"])
+        self.assertIn("condition", orders[0])
+        self.assertEqual(self.client.get("/api/strategies/_definitions", params={"event": "login"}).json(),
+                         [item for item in everything if item["event"] == "login"])
 
     def test_contract_error_statuses_have_real_error_envelopes(self):
         def call(method, path, expected, **kwargs):
@@ -141,7 +163,8 @@ class RouteContractTest(unittest.TestCase):
             ("DELETE", "/api/variables/missing"), ("GET", "/api/variables/missing/log"),
             ("GET", "/api/strategies/missing"), ("PUT", "/api/strategies/missing"),
             ("DELETE", "/api/strategies/missing"), ("PUT", "/api/strategies/missing/status"),
-            ("PUT", "/api/strategies/missing/priority"), ("GET", "/api/trace/events/missing"),
+            ("PUT", "/api/strategies/missing/priority"), ("GET", "/api/strategies/missing/log"),
+            ("GET", "/api/trace/events/missing"),
         ]:
             call(method, path, 404, json={} if method in {"PUT", "DELETE"} else None)
 
@@ -163,6 +186,8 @@ class RouteContractTest(unittest.TestCase):
         # 422: request-shape and business validation on applicable routes.
         # 422：适用路由的请求形状与业务校验。
         call("GET", "/api/variables", 422, params={"page": 0})
+        call("GET", "/api/variables/contract_variable/log", 422, params={"page": 0})
+        call("GET", "/api/strategies/contract_strategy/log", 422, params={"pageSize": 0})
         call("POST", "/api/variables", 422, json={})
         call("PUT", "/api/variables/contract_variable", 422, json={})
         call("POST", "/api/variables/_script-tests", 422, json={"definition": {}})
@@ -175,18 +200,14 @@ class RouteContractTest(unittest.TestCase):
 
         # Status validation and engine unavailability are explicit contract errors.
         # 状态校验与引擎不可用是契约声明的错误分支。
-        with patch.object(self.service, "_validate_set", return_value=[issue("type", ["condition"], expected="object")]):
+        with patch.object(self.service.gate, "validate_set", return_value=[issue("type", ["strategies", 0, "condition"], expected="object")]):
             call("PUT", "/api/strategies/contract_strategy/status", 422, json={"status": "online"})
-        with patch("server.service.get_engine", side_effect=EngineUnavailable("engine unavailable")):
-            call("GET", "/api/variables/_definitions", 503)
-        with patch.object(self.service, "host", {"protocolVersion": 1}):
-            call("GET", "/api/catalog", 422)
 
     def test_every_demo_route_exists_and_returns_its_success_status(self):
         # Demo host routes have an independent contract and request fixtures;
-        # they must not inflate the SDK's 19-route DecisionClient contract.
-        # Demo 宿主路由使用独立契约与请求样例，不扩充 SDK 的 19 条客户端契约。
-        self.assertEqual(len(ROUTES), 19)
+        # they must not inflate the SDK's 21-route DecisionClient contract.
+        # Demo 宿主路由使用独立契约与请求样例，不扩充 SDK 的 21 条客户端契约。
+        self.assertEqual(len(ROUTES), 21)
         self.assertEqual(len(DEMO_ROUTES), 12)
         actual = {(method, route.path) for route in self.app_module.app.routes
                   for method in getattr(route, "methods", ())}
@@ -252,27 +273,80 @@ class RouteContractTest(unittest.TestCase):
                 self.assertIn("error", response.json())
                 if status == 422:
                     self.assertTrue(response.json()["issues"])
+        # 409: a variable definition changes while ingest computes its snapshots.
+        # 409：实时接入计算快照期间变量定义被修改。
+        original = protocol.write_timeout
+        def concurrent_write_then(deadline):
+            changed = {**self.disposable_variable, "name": "接入期间改名"}
+            with self.service.store.write() as conn:
+                conn.execute("UPDATE variables SET definition=? WHERE code=?",
+                             (json.dumps(changed, ensure_ascii=False), changed["code"]))
+            return original(deadline)
+        record = {"user": "contract", "amount": 10, "channel": "web", "region": "beijing", "createdAt": "2026-12-22T10:00:00Z"}
+        with writes_through(concurrent_write_then):
+            response = self.client.post("/api/demo/ingest", json={"eventCode": "order", "eventRecord": record})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["issues"][0]["code"], "staleData")
         declared = {(route["name"], status) for route in DEMO_ROUTES for status in route["errors"]}
         represented = {
             "host.fields.list": {422}, "host.fields.create": {409, 422}, "host.fields.get": {404},
-            "host.fields.update": {404, 422}, "host.fields.delete": {404, 409},
+            "host.fields.update": {404, 409, 422}, "host.fields.delete": {404, 409},
             "host.events.list": {422}, "host.events.create": {409, 422}, "host.events.get": {404},
-            "host.events.update": {404, 422}, "host.events.delete": {404, 409},
-            "demo.ingest": {422}, "strategies.hits": {404, 422},
+            "host.events.update": {404, 409, 422}, "host.events.delete": {404, 409},
+            "demo.ingest": {409, 422}, "strategies.hits": {404, 422},
         }
         self.assertEqual(declared, {(name, status) for name, statuses in represented.items() for status in statuses})
 
+    def test_writes_return_409_stale_data_when_data_changes_during_validation(self):
+        # One real concurrent write lands between the validated snapshot and the write transaction.
+        # 在已校验的快照与写事务之间插入一次真实并发写入。
+        original = protocol.write_timeout
+        writes = iter(range(1, 100))
+        def concurrent_write_then(deadline):
+            changed = {**self.disposable_variable, "name": f"并发改名 {next(writes)}"}
+            with self.service.store.write() as conn:
+                conn.execute("UPDATE variables SET definition=? WHERE code=?",
+                             (json.dumps(changed, ensure_ascii=False), changed["code"]))
+            return original(deadline)
+        cases = [
+            ("PUT", "/api/variables/contract_variable", {**self.variable, "name": "改名"}),
+            ("PUT", "/api/strategies/contract_strategy", {**self.strategy, "name": "改名"}),
+            ("PUT", "/api/strategies/contract_strategy/priority", {"priority": 77}),
+            ("PUT", "/api/host/fields/region", {"code": "region", "label": "地区（改）", "dataType": "string"}),
+            ("PUT", "/api/host/events/login", {"code": "login", "label": "登录（改）",
+                                               "fields": ["user", "channel", "region", "active", "createdAt"]}),
+        ]
+        for method, path, body in cases:
+            with self.subTest(path=path), writes_through(concurrent_write_then):
+                response = self.client.request(method, path, json=body)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["issues"][0]["code"], "staleData")
+    def test_strategy_issues_are_relative_to_the_written_strategy(self):
+        # Write routes report issues relative to the body; other strategies' issues would be ['affected', code, ...].
+        # 写接口的问题路径相对请求体；其他策略的问题为 ['affected', 编码, ...]。
+        others = [item for item in self.client.get("/api/strategies/_definitions", params={"event": "order"}).json()
+                  if item["code"] != "contract_strategy"]
+        self.assertTrue(others)
+        broken = {**self.strategy, "outputs": {**self.strategy["outputs"], "decision": "NOT_A_LEVEL"}}
+        for method, path, body in [("PUT", "/api/strategies/contract_strategy", broken),
+                                   ("POST", "/api/strategies", {**broken, "code": "contract_broken"})]:
+            with self.subTest(method=method):
+                response = self.client.request(method, path, json=body)
+                self.assertEqual(response.status_code, 422, response.text)
+                decision_issues = [item for item in response.json()["issues"] if item["path"][-1:] == ["decision"]]
+                self.assertTrue(decision_issues, response.text)
+                self.assertEqual([item["path"] for item in decision_issues], [["outputs", "decision"]], response.text)
     def test_all_contract_error_lists_are_represented_by_error_cases(self):
         # Guard against silently omitting a newly declared contract status.
         # 防止测试集悄悄遗漏新声明的契约状态。
         declared = {(route["name"], status) for route in ROUTES for status in route["errors"]}
         represented = {
-            "catalog": {422}, "variables.list": {422}, "variables.definitions": {503},
-            "variables.create": {409, 422}, "variables.get": {404}, "variables.update": {404, 422},
-            "variables.delete": {404, 409}, "variables.scriptTests": {422}, "variables.log": {404},
-            "strategies.list": {422}, "strategies.create": {409, 422}, "strategies.get": {404},
-            "strategies.update": {404, 422}, "strategies.status": {404, 409, 422},
-            "strategies.priority": {404, 422}, "strategies.delete": {404, 409}, "simulation": {422},
+            "catalog": set(), "variables.list": {422}, "variables.definitions": set(),
+            "variables.create": {409, 422}, "variables.get": {404}, "variables.update": {404, 409, 422},
+            "variables.delete": {404, 409}, "variables.scriptTests": {422}, "variables.log": {404, 422},
+            "strategies.list": {422}, "strategies.create": {409, 422}, "strategies.get": {404}, "strategies.definitions": set(),
+            "strategies.update": {404, 409, 422}, "strategies.status": {404, 409, 422},
+            "strategies.priority": {404, 409, 422}, "strategies.delete": {404, 409}, "strategies.log": {404, 422}, "simulation": {422},
             "trace.events": {422}, "trace.detail": {404},
         }
         self.assertEqual(declared, {(name, status) for name, statuses in represented.items() for status in statuses})

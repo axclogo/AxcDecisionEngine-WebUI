@@ -1,4 +1,3 @@
-import importlib
 import json
 import tempfile
 import threading
@@ -9,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from server import engine as engine_module
-from server.service import APIProblem, DecisionService
+from server.protocol import APIProblem
+from server.service import DecisionService
 from server.script_runtime import Deadline, OperationCancelled
 from server.store import Store
 
@@ -19,6 +19,7 @@ class StoreConcurrencyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / "test.sqlite3")
             service = DecisionService(store)
+            service.initialize()
             self.addCleanup(store.close)
             service.initialize()
             with store.connection() as conn:
@@ -27,20 +28,20 @@ class StoreConcurrencyTest(unittest.TestCase):
                 writer.execute("UPDATE metadata SET value=value WHERE key='host'")
                 started = time.monotonic()
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    rows = pool.submit(service.store.list_variables, 1, 20, None, None).result(timeout=1)
+                    rows = pool.submit(service.store.variable_records_snapshot).result(timeout=1)
                 self.assertLess(time.monotonic() - started, 0.8)
-                self.assertTrue(rows["items"])
+                self.assertTrue(rows[0])
 
 
 class OptimisticConcurrencyTest(unittest.TestCase):
     def setUp(self):
         self.service = DecisionService(Store(":memory:"))
-        self.addCleanup(self.service.store.close)
         self.service.initialize()
+        self.addCleanup(self.service.store.close)
 
     def test_competing_variable_updates_reject_stale_writer(self):
         barrier = threading.Barrier(2)
-        original = self.service._run_tests
+        original = self.service.gate.run_tests
 
         def synchronized(*args, **kwargs):
             barrier.wait(timeout=2)
@@ -51,27 +52,27 @@ class OptimisticConcurrencyTest(unittest.TestCase):
             "spec": {"event": "order", "expression": "amount * 2.0", "outputType": "number",
                      "onError": {"mode": "fail"}, "tests": [{"inputs": {"amount": 2}, "expected": 4}]},
         }
-        self.service.create_variable(definition)
+        self.service.variables.create(definition)
 
         def update(name):
             candidate = {**definition, "name": name}
             try:
-                return self.service.update_variable("racing_expression", candidate)
+                return self.service.variables.update("racing_expression", candidate)
             except APIProblem as exc:
                 return exc.status
 
-        with patch.object(self.service, "_run_tests", side_effect=synchronized):
+        with patch.object(self.service.gate, "run_tests", side_effect=synchronized):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(update, ["名称 A", "名称 B"]))
         self.assertEqual(sum(isinstance(item, dict) for item in results), 1)
         self.assertEqual(results.count(409), 1)
-        self.assertIn(self.service.get_variable("racing_expression")["definition"]["name"], {"名称 A", "名称 B"})
+        self.assertIn(self.service.variables.get("racing_expression")["definition"]["name"], {"名称 A", "名称 B"})
 
     def test_reference_change_during_validation_rejects_create(self):
-        original = self.service._impact_strategies
+        original = self.service.gate.impact
         changed = False
 
-        def mutate(definitions, strategies, variable_codes, deadline=None):
+        def mutate(definitions, strategies, variable_codes, deadline=None, **options):
             nonlocal changed
             if not changed:
                 changed = True
@@ -82,16 +83,16 @@ class OptimisticConcurrencyTest(unittest.TestCase):
                     conn.execute("UPDATE variables SET definition=? WHERE code=?",
                                  (json.dumps(changed_definition, ensure_ascii=False), changed_definition["code"]))
                 definitions, strategies = self.service.store.decision_snapshot()
-            return original(definitions, strategies, variable_codes, deadline)
+            return original(definitions, strategies, variable_codes, deadline, **options)
 
         definition = {
             "version": 1, "code": "stale_create", "name": "过期创建", "description": "", "kind": "aggregate",
             "spec": {"events": ["login"], "precondition": None, "groupBy": ["user"], "function": "count",
                      "window": {"type": "near", "count": 30, "unit": "day"}, "maxLag": {"count": 3, "unit": "day"}},
         }
-        with patch.object(self.service, "_impact_strategies", side_effect=mutate):
+        with patch.object(self.service.gate, "impact", side_effect=mutate):
             with self.assertRaises(APIProblem) as raised:
-                self.service.create_variable(definition)
+                self.service.variables.create(definition)
         self.assertEqual(raised.exception.status, 409)
         self.assertEqual(raised.exception.issues[0]["code"], "staleData")
         self.assertIsNone(self.service.store.get_variable("stale_create"))

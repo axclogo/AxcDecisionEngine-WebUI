@@ -16,7 +16,7 @@ const record = { definition: variable, createdAt: now, updatedAt: now, updatedBy
 const strategyRecord = { strategy, transitions: ['trial', 'online'], createdAt: now, updatedAt: now, updatedBy: 'contract' };
 const page = (items: unknown[]) => ({ items, total: items.length, page: 1, pageSize: 20 });
 const detail: TraceDetail = {
-  eventCode: 'order', eventId: 'sim-contract', eventRecord: { amount: 1 },
+  eventCode: 'order', eventId: 'sim-contract', source: 'simulation', eventRecord: { amount: 1 },
   result: { protocolVersion: 1, setVersion: 'contract', eventCode: 'order', eventId: 'sim-contract', decidedAt: now, hit: false, decision: null, labels: [], incomplete: false, strategies: [], variables: [], frequencyMarks: [] },
   strategies: [], variables: [],
 };
@@ -31,8 +31,10 @@ const server = setupServer(
   http.delete('/api/variables/:code', () => new HttpResponse(null, { status: 204 })),
   http.post('/api/variables/_script-tests', () => HttpResponse.json([{ index: 0, pass: true, value: 1 }])),
   http.get('/api/variables/:code/log', () => HttpResponse.json(page([{ at: now, actor: 'contract', action: 'create', summary: 'created' }]))),
+  http.get('/api/strategies/:code/log', () => HttpResponse.json(page([{ at: now, actor: 'contract', action: 'status', summary: 'online' }]))),
   http.get('/api/strategies', () => HttpResponse.json(page([{ code: strategy.code, name: strategy.name, event: strategy.event, mode: strategy.mode, status: strategy.status, priority: strategy.priority, transitions: ['trial', 'online'], updatedBy: 'contract', updatedAt: now }]))),
   http.post('/api/strategies', () => HttpResponse.json(strategyRecord, { status: 201 })),
+  http.get('/api/strategies/_definitions', ({ request }) => HttpResponse.json(new URL(request.url).searchParams.get('event') === 'order' ? [strategy] : [])),
   http.get('/api/strategies/:code', () => HttpResponse.json(strategyRecord)),
   http.put('/api/strategies/:code', () => HttpResponse.json(strategyRecord)),
   http.put('/api/strategies/:code/status', () => HttpResponse.json(strategyRecord)),
@@ -49,7 +51,7 @@ afterAll(() => server.close());
 describe('shared HTTP route contracts', () => {
   it('covers every documented route through createHttpClient', async () => {
     const routes = read('contract/routes.json') as Array<{ name: string }>;
-    expect(routes).toHaveLength(19);
+    expect(routes).toHaveLength(21);
     const client = createHttpClient({ base: '/api' });
     expect((await client.catalog.get()).host).toEqual(host);
     expect((await client.variables.list({ page: 1, pageSize: 20 })).items).toHaveLength(1);
@@ -63,10 +65,13 @@ describe('shared HTTP route contracts', () => {
     expect((await client.strategies.list({ page: 1, pageSize: 20 })).items).toHaveLength(1);
     expect((await client.strategies.create(strategy)).strategy).toEqual(strategy);
     expect((await client.strategies.get(strategy.code)).strategy).toEqual(strategy);
+    expect(await client.strategies.definitions({ event: 'order' })).toEqual([strategy]);
+    expect(await client.strategies.definitions({ event: 'login' })).toEqual([]);
     expect((await client.strategies.update(strategy.code, strategy)).strategy).toEqual(strategy);
     expect((await client.strategies.setStatus(strategy.code, 'online')).strategy).toEqual(strategy);
     expect((await client.strategies.setPriority(strategy.code, 10)).strategy).toEqual(strategy);
     await expect(client.strategies.remove(strategy.code)).resolves.toBeUndefined();
+    expect((await client.strategies.log(strategy.code, { page: 1, pageSize: 20 })).items).toHaveLength(1);
     expect((await client.simulation.run({ eventCode: 'order', eventRecord: {}, includeDraft: false, pluginMode: 'asConfigured' })).eventId).toBe(detail.eventId);
     expect((await client.trace.events({ page: 1, pageSize: 20, from: now, to: now })).items).toHaveLength(1);
     expect((await client.trace.detail(detail.eventId)).result.hit).toBe(false);

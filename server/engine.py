@@ -19,7 +19,7 @@ def _validate_engine(module: Any) -> None:
     required = (
         "validate_host", "validate_variable", "variable_dependencies", "strategy_dependencies",
         "run_variable_tests", "validate_decision_set", "compile", "plan",
-        "decide", "resume", "definition_hash",
+        "decide", "resume",
     )
     missing = [name for name in required if not callable(getattr(module, name, None))]
     missing.extend(name for name in ("PROTOCOL_VERSION", "PROTOCOL_CONSTANTS")
@@ -49,7 +49,7 @@ def get_engine() -> Any:
             raise EngineUnavailable(
                 "未安装 Python 决策引擎 axc-decision-engine。请安装已发布的同版本 wheel，"
                 "或从 AxcDecisionEngine 仓库构建后执行 "
-                "python -m pip install <axc_decision_engine-...whl>；"
+                "uv pip install --python .venv/bin/python <axc_decision_engine-...whl>；"
                 "参考宿主不会伪造校验、脚本或决策结果。"
             ) from exc
         _validate_engine(candidate)
@@ -60,8 +60,6 @@ def get_engine() -> Any:
         return _engine
 
 
-def require_engine() -> Any:
-    return get_engine()
 
 
 def engine_input_issue(exc: Exception) -> dict:

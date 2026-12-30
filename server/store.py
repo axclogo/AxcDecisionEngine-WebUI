@@ -71,6 +71,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS logs_entity_code ON logs(entity, code, id);
                 CREATE TABLE IF NOT EXISTS events (
                     event_id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL DEFAULT 'live',
                     event_code TEXT NOT NULL,
                     decided_at TEXT NOT NULL,
                     hit INTEGER NOT NULL,
@@ -100,8 +101,19 @@ class Store:
                     state TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS frequency_marks (
+                    strategy TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    PRIMARY KEY (strategy, status, key)
+                );
                 """
             )
+            # Databases created before decisions carried their source hold only live events.
+            # 早于“来源”字段的数据库只有实时事件。
+            if "source" not in {row["name"] for row in conn.execute("PRAGMA table_info(events)")}:
+                conn.execute("ALTER TABLE events ADD COLUMN source TEXT NOT NULL DEFAULT 'live'")
             conn.commit()
 
     def close(self) -> None:
@@ -147,36 +159,13 @@ class Store:
         with self.write() as conn:
             conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('host', ?)", (dumps(host),))
 
-    def ensure_host_catalog_schema(self) -> None:
-        """Add Demo tables to a database opened by an older Store instance.
-        为旧 Store 实例打开的数据库补充 Demo 数据表。"""
-        with self.connection() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS host_fields (
-                    code TEXT PRIMARY KEY, definition TEXT NOT NULL,
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS host_events (
-                    code TEXT PRIMARY KEY, definition TEXT NOT NULL,
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS demo_variable_state (
-                    code TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL
-                );
-                """
-            )
-            conn.commit()
-
     def seed_host_catalog(self, host: dict) -> None:
-        """Upgrade legacy databases without replacing already edited catalog rows.
-        为旧数据库补齐目录表；已编辑的目录行不会被种子覆盖。"""
-        self.ensure_host_catalog_schema()
+        """Seed catalog rows once from the host fixture; later edits and deletions are never overwritten.
+        仅从宿主种子写入一次目录行；之后的编辑与删除不会被覆盖。"""
         now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         with self.write() as conn:
-            # One-way migration marker: deleted catalog entries must never be
-            # resurrected from legacy metadata on a later service restart.
-            # 单向迁移标记：重启时绝不能用旧元数据复活已删除的目录条目。
+            # One-way marker: a restart must not resurrect deleted catalog entries.
+            # 单向标记：重启时不得复活已删除的目录条目。
             if conn.execute("SELECT 1 FROM metadata WHERE key='host_catalog_seeded'").fetchone():
                 return
             for table in ("host_fields", "host_events"):
@@ -224,6 +213,28 @@ class Store:
                 (code, dumps(state), now),
             )
 
+    @staticmethod
+    def frequency_key(key: dict) -> str:
+        return dumps({"field": key["field"], "value": key["value"]})
+
+    def executed_frequencies(self, planned: list[dict], at: float) -> list[dict]:
+        """Which planned frequency controls already ran for their key within their window, as the engine's
+        `frequencyExecuted`. / 计划中的频控里，哪些键在窗口内已执行过。"""
+        with self.connection() as conn:
+            return [{"strategy": item["strategy"], "status": item["status"]} for item in planned if conn.execute(
+                "SELECT 1 FROM frequency_marks WHERE strategy=? AND status=? AND key=? AND expires_at>?",
+                (item["strategy"], item["status"], self.frequency_key(item["key"]), at)).fetchone()]
+
+    @staticmethod
+    def save_frequency_marks(conn: sqlite3.Connection, marks: list[dict], at: float, seconds: Callable[[dict], int]) -> None:
+        """Records the decision's frequency marks; each blocks its strategy for its key until its window ends."""
+        conn.execute("DELETE FROM frequency_marks WHERE expires_at<=?", (at,))
+        for mark in marks:
+            conn.execute(
+                "INSERT INTO frequency_marks(strategy,status,key,expires_at) VALUES (?,?,?,?) "
+                "ON CONFLICT(strategy,status,key) DO UPDATE SET expires_at=excluded.expires_at",
+                (mark["strategy"], mark["status"], Store.frequency_key(mark["key"]), at + seconds(mark["window"])))
+
     def demo_states(self) -> dict[str, dict]:
         with self.connection() as conn:
             rows = list(conn.execute("SELECT code,state FROM demo_variable_state"))
@@ -235,7 +246,7 @@ class Store:
         with self.connection() as conn:
             rows = list(conn.execute(
                 "SELECT event_id,event_code,decided_at,detail FROM events "
-                "WHERE event_code IN (SELECT json_extract(strategy,'$.event') FROM strategies WHERE code=?) "
+                "WHERE source='live' AND event_code IN (SELECT json_extract(strategy,'$.event') FROM strategies WHERE code=?) "
                 "ORDER BY decided_at DESC,rowid DESC", (code,),
             ))
         items = []
@@ -274,22 +285,16 @@ class Store:
             "createdAt": row["created_at"], "updatedAt": row["updated_at"], "updatedBy": row["updated_by"],
         }
 
-    def list_variables(self, page: int, page_size: int, q: str | None, kind: str | None) -> dict:
+    def variable_records_snapshot(self) -> tuple[list[dict], list[dict]]:
+        """Every stored variable record and every strategy, read in one consistent snapshot.
+        在同一快照中读取全部变量记录与策略。"""
         with self.connection() as conn:
-            rows = list(conn.execute("SELECT * FROM variables ORDER BY code"))
-        definitions = [loads(row["definition"]) for row in rows]
-        items = []
-        for row, definition in zip(rows, definitions):
-            if q and q.lower() not in (definition["code"] + " " + definition["name"]).lower():
-                continue
-            if kind and definition["kind"] != kind:
-                continue
-            items.append({
-                "code": definition["code"], "name": definition["name"], "kind": definition["kind"],
-                "outputType": output_type(definition), "referencedBy": 0,
-                "updatedBy": row["updated_by"], "updatedAt": row["updated_at"],
-            })
-        return page_result(items, page, page_size)
+            conn.execute("BEGIN")
+            try:
+                return ([self._variable_record(row) for row in conn.execute("SELECT * FROM variables ORDER BY code")],
+                        self._strategies(conn))
+            finally:
+                conn.rollback()
 
     def variable_definitions(self) -> list[dict]:
         with self.connection() as conn:
@@ -365,15 +370,15 @@ class Store:
             if before_write is not None:
                 before_write(conn)
             conn.execute(
-                "INSERT INTO events(event_id,event_code,decided_at,hit,decision,incomplete,hit_count,detail) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (detail["eventId"], detail["eventCode"], result["decidedAt"], int(result["hit"]),
+                "INSERT INTO events(event_id,source,event_code,decided_at,hit,decision,incomplete,hit_count,detail) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (detail["eventId"], detail["source"], detail["eventCode"], result["decidedAt"], int(result["hit"]),
                  result["decision"], int(result["incomplete"]), hit_count, dumps(detail)),
             )
 
     def list_events(self, filters: dict, page: int, page_size: int) -> dict:
         clauses, params = [], []
-        for column, key in (("event_code", "eventCode"), ("event_id", "eventId"), ("decision", "decision")):
+        for column, key in (("event_code", "eventCode"), ("event_id", "eventId"), ("decision", "decision"), ("source", "source")):
             if filters.get(key):
                 clauses.append(f"{column}=?")
                 params.append(filters[key])
@@ -387,12 +392,12 @@ class Store:
         with self.connection() as conn:
             total = conn.execute(f"SELECT COUNT(*) AS n FROM events WHERE {where}", params).fetchone()["n"]
             rows = list(conn.execute(
-                f"SELECT event_id,event_code,decided_at,hit,decision,incomplete,hit_count "
+                f"SELECT event_id,source,event_code,decided_at,hit,decision,incomplete,hit_count "
                 f"FROM events WHERE {where} ORDER BY decided_at DESC, rowid DESC LIMIT ? OFFSET ?",
                 (*params, page_size, (page - 1) * page_size),
             ))
         items = [{
-            "eventId": row["event_id"], "eventCode": row["event_code"], "decidedAt": row["decided_at"],
+            "eventId": row["event_id"], "source": row["source"], "eventCode": row["event_code"], "decidedAt": row["decided_at"],
             "hit": bool(row["hit"]), "decision": row["decision"], "incomplete": bool(row["incomplete"]),
             "hitCount": row["hit_count"],
         } for row in rows]
@@ -413,15 +418,3 @@ TRANSITIONS = {
 def page_result(items: list, page: int, page_size: int) -> dict:
     start = (page - 1) * page_size
     return {"items": items[start:start + page_size], "total": len(items), "page": page, "pageSize": page_size}
-
-
-def output_type(definition: dict) -> str:
-    kind, spec = definition["kind"], definition["spec"]
-    if kind == "trend":
-        return "number/enum"
-    if kind in {"expression", "script"}:
-        return spec["outputType"]
-    if kind == "aggregate":
-        function = spec["function"]
-        return "number" if function in {"count", "sum", "distinct"} else ("array" if function == "top_n" else "target")
-    return "provider"

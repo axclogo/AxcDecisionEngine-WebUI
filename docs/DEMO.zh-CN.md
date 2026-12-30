@@ -19,7 +19,7 @@
 - 字段、事件、变量、策略的新建和编辑统一使用 UIKit `Dialog`。
 - 字段、事件、变量、策略的 Record 查看，以及事件回溯和命中详情统一使用 UIKit `Drawer`。
 - 列表保留删除、状态流转等行内操作；弹窗和抽屉支持 Escape、焦点恢复与遮罩关闭。
-- SDK 页面默认仍为内联模式；Demo 通过 `presentation="overlay"` 启用弹窗/抽屉，嵌入宿主可按需选择。
+- 这也是 SDK 页面的默认展示方式（`presentation="overlay"`）；嵌入宿主需要整页编辑时传 `presentation="inline"`。
 
 ### 页面与接口的对应关系
 
@@ -30,7 +30,7 @@
 | 变量管理 | `/variables`、`VariableClient` | `/api/variables` |
 | 策略管理 | `/strategies`、`StrategyClient` | `/api/strategies` |
 | 实时接入 | Demo 页复用 `EventField` 渲染，不属于 SDK 公共页 | `/api/demo/ingest` |
-| 策略命中日志 | Demo 页复用导航与协议类型 | `/api/strategies/{code}/hits` |
+| 策略命中日志 | Demo 页使用宿主自己的 client 与 SDK 协议类型 | `/api/strategies/{code}/hits` |
 | 事件回溯 | `/trace`、`TraceClient` | `/api/trace/events` |
 
 SDK 消费者可以只嵌入变量或策略页面；字段、事件和实时接入属于宿主能力，不应为了 Demo 菜单扩张 SDK 的公共协议。
@@ -71,15 +71,14 @@ sequenceDiagram
 - Node.js >= 22.18.0
 - Python 3.9+
 - 同版本 `AxcDecisionEngine` wheel 与前端包
-- 同级目录 `AxcUIKit-TypeScript`（需为 `0.15.0` 对应版本）、`AxcDecisionEngine/dist/package`
+- 同级目录 `AxcUIKit-TypeScript`（需为 `0.16.0` 对应版本）、`AxcDecisionEngine/dist/package`
 
 ```sh
 npm install --install-links
 
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install ../AxcDecisionEngine/dist/wheels/axc_decision_engine-1.0.0-*.whl
-python -m pip install -r server/requirements.txt
+uv venv .venv --python 3.13
+uv pip install --python .venv/bin/python ../AxcDecisionEngine/dist/wheels/axc_decision_engine-1.0.0-*.whl
+uv pip install --python .venv/bin/python -r server/requirements.txt
 
 npm run demo
 ```
@@ -144,7 +143,7 @@ npm run demo
 
 **验收点**：表达式测试通过后才能保存；变量被策略引用后不能直接删除；变量更新会触发传递影响面校验。
 
-对应接口：`POST /api/variables`、`POST /api/variables/_script-tests`，协议见 [变量](API.zh-CN.md#2-变量)。
+对应接口：`POST /api/variables`（表达式测试在浏览器引擎中运行；只有脚本测试调用 `POST /api/variables/_script-tests`），协议见 [变量](API.zh-CN.md#2-变量)。
 
 ### 3.4 策略管理：配置、试跑并上线
 
@@ -175,7 +174,7 @@ npm run demo
 
    选择包含草稿策略；此时 `payable_amount` 由宿主按模拟链路计算。若当前宿主只对累计/趋势/静态提供 fixture，表达式仍由真实引擎计算。
 4. 确认该策略命中，结果为 `PENDING`，并产生一条模拟事件记录。
-5. 返回策略列表，将 `large_coupon_order` 从 `draft` 上线为 `online`。只有 `online` 策略参与实时接入。
+5. 返回策略列表，将 `large_coupon_order` 从 `draft` 上线为 `online`。默认只有 `trial` 与 `online` 策略参与实时接入，`draft` 不参与。
 
 **验收点**：保存时校验当前策略与同事件策略组成的决策集；状态流转由服务端 `transitions` 决定；上线后刷新列表，状态仍为 `online`。
 
@@ -205,12 +204,12 @@ curl -X POST http://127.0.0.1:8766/api/demo/ingest \
   }'
 ```
 
-接口返回完整 `TraceDetail`，其中 `eventId` 为 `sim-<uuid>`，`result.hit = true`、`result.decision = "PENDING"`。改变 `amount` 或 `coupon_amount` 再提交，可验证未命中路径。将 `includeDraft` 改为 `true`，可让 draft 与 trial 策略参与本次接入决策。
+接口返回完整 `TraceDetail`，其中 `eventId` 为 `sim-<uuid>`，`result.hit = true`、`result.decision = "PENDING"`。改变 `amount` 或 `coupon_amount` 再提交，可验证未命中路径。默认 `trial` 与 `online` 策略参与决策；将 `includeDraft` 改为 `true`，可让 draft 策略也参与本次接入决策。
 
 **验收点**：
 
 - 接入返回的是真实引擎执行结果，不是页面写死的答案。
-- `includeDraft = false` 时仅执行 `online` 策略；`includeDraft = true` 时包含 draft 与 trial 策略。
+- `includeDraft = false` 时执行 `trial` 与 `online` 策略；`includeDraft = true` 时另把 draft 策略作为 trial 执行。
 - 事件与结果写入 SQLite；刷新页面后，事件回溯和命中日志仍可查询。
 - 同一事件的结果可从接口响应取得，也可通过事件 ID 重新追溯。
 
@@ -247,9 +246,9 @@ SQLite 保存的是定义、状态、事件记录、执行快照和日志。重�
 
 实时接入采用逐请求处理：
 
-1. 按事件目录校验 `eventRecord` 的字段与类型。
+1. 校验请求形状：事件编码存在、`eventRecord` 是不超过 64 KiB 的对象（不按目录校验字段类型）。
 2. 由轻量模拟模块生成本次决策所需的变量快照。
-3. 使用真实引擎编译并执行策略：默认仅 `online`，`includeDraft = true` 时包含 draft 与 trial。
+3. 使用真实引擎编译并执行策略：默认执行 `trial` 与 `online`，`includeDraft = true` 时另把 draft 作为 trial 执行。
 4. 将事件、定义快照、逐策略结果、变量取值与命中日志写入 SQLite。
 5. 返回 `TraceDetail`，供页面和后续回溯使用。
 
@@ -260,13 +259,13 @@ SQLite 保存的是定义、状态、事件记录、执行快照和日志。重�
 | 能力 | Demo 边界 |
 | --- | --- |
 | 流式消费 | 没有 Kafka/Pulsar 等消息队列；每次 HTTP 请求独立处理 |
-| 窗口状态 | 不维护真实滑动/会话窗口；累计与趋势快照是模拟输入 |
+| 窗口状态 | 不维护真实滑动/会话窗口：只裁剪 `near` 窗口，`current`、`previous` 与不限窗口累计全部历史；趋势只支持次数与求和 |
 | 前置条件与延迟 | 快照模块不过滤变量前置条件，也不模拟 `maxLag` 数据延迟；策略条件仍由真实引擎执行 |
 | Exactly-once | 不提供跨服务幂等、事务消息或端到端恰好一次保证 |
 | 乱序与迟到 | 不实现 watermark、allowed lateness 或乱序重算 |
 | 背压与扩容 | 单进程同步处理，无分区、并行度或水平扩容 |
 | 故障恢复 | 依赖本地进程与 SQLite；进程中断后的任务续跑不在范围内 |
-| 频控状态 | 沿用参考宿主能力，不提供分布式频控存储 |
+| 频控状态 | 频控标记存于单机 SQLite：实时接入写入，窗口内同一键值不再执行；模拟试跑读取但不消耗。不提供跨实例一致性 |
 | 外部服务 | 插件为固定 fixture，不调用真实模型、HTTP 或风控服务 |
 
 因此，模拟变量快照只适合验证协议和执行路径，**不能用于判断真实历史风险、容量或延迟**。模拟试跑与实时接入都通过 `includeDraft` 控制是否包含草稿；模拟试跑还支持手填快照，实时接入使用轻量模拟模块准备快照。
@@ -281,7 +280,7 @@ SQLite 保存的是定义、状态、事件记录、执行快照和日志。重�
 | 轻量变量快照 | Flink 等流计算 + Redis/OLAP 取值服务 | 窗口状态、watermark、迟到数据、水位、回补、版本一致性 |
 | 单机 SQLite | PostgreSQL/MySQL 等共享存储 | 事务隔离、迁移、备份、审计、保留期、多租户 |
 | 同步 Python 引擎执行 | 决策执行服务 | 超时预算、隔离、并发控制、降级、版本灰度 |
-| 本地频控 | Redis 或专用频控服务 | 原子性、TTL、跨实例一致性、故障策略 |
+| SQLite 频控标记表 | Redis 或专用频控服务 | 原子性、TTL、跨实例一致性、故障策略 |
 | 插件 fixture | 真实模型/HTTP/脚本服务 | 权限、超时、熔断、重试、调用预算、数据脱敏 |
 | 事件与命中日志表 | 日志管道 + OLAP/检索引擎 | 大吞吐写入、分层存储、索引、采样与归档 |
 | `reference` 操作人 | 宿主身份与权限系统 | 用户鉴权、角色权限、审批、操作审计 |
@@ -304,11 +303,11 @@ SQLite 保存的是定义、状态、事件记录、执行快照和日志。重�
 
 ### 实时接入没有命中新策略
 
-检查策略状态与 `includeDraft`：默认 `false` 仅执行 `online` 策略；需要 draft 或 trial 策略参与时设为 `true`。
+检查策略状态与 `includeDraft`：默认 `false` 只执行 `trial` 与 `online` 策略；需要 draft 策略参与时设为 `true`。
 
 ### 接入请求返回 422
 
-检查事件编码是否存在，以及事件记录是否满足目录中的字段和类型要求。时间使用带时区的 RFC 3339 字符串，例如 `2026-12-23T10:00:01Z`。
+检查事件编码是否存在、`eventRecord` 是否为对象，以及时间是否为带时区的 RFC 3339。时间使用带时区的 RFC 3339 字符串，例如 `2026-12-23T10:00:01Z`。
 
 ### 重启后数据消失
 

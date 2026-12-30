@@ -62,7 +62,6 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 0",
     "test": "vitest run",
-    "test:engine": "vitest run tests/real-engine.test.ts",
     "test:server": ".venv/bin/python -m unittest discover -s server/tests -v",
     "test:package": "node scripts/package-check.mjs",
     "test:browser": "node scripts/browser-check.mjs",
@@ -71,25 +70,31 @@
   },
   "peerDependencies": {
     "@axclogo/decision-engine": "^1.0.0",
-    "@axclogo/eval": "^0.4.0",
-    "@axclogo/uikit": "^0.15.0",
-    "@douyinfe/semi-ui": "2.79.0",
+    "@axclogo/eval": "^0.6.0",
+    "@axclogo/uikit": "^0.16.0",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@douyinfe/semi-icons": "^2.79.0",
+    "@douyinfe/semi-ui": "^2.79.0",
     "@tanstack/react-query": "^5.108.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
-  },
-  "peerDependenciesMeta": {
-    "@axclogo/decision-engine": {
-      "optional": true
-    }
   },
   "dependencies": {
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@axclogo/decision-engine": "file:../AxcDecisionEngine/dist/package",
-    "@axclogo/eval": "0.4.0",
+    "@axclogo/eval": "0.6.0",
     "@axclogo/uikit": "file:../AxcUIKit-TypeScript",
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
     "@douyinfe/semi-icons": "2.79.0",
     "@douyinfe/semi-ui": "2.79.0",
     "@playwright/test": "1.56.0",
@@ -116,5 +121,10 @@
   "license": "MIT",
   "publishConfig": {
     "access": "public"
+  },
+  "peerDependenciesMeta": {
+    "@axclogo/eval": {
+      "optional": true
+    }
   }
 }

@@ -51,3 +51,5 @@ body {
   .gallery-meta { display: none; }
   .gallery-main { padding: 20px 16px; }
 }
+.demo-form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.demo-labelled { position: relative; min-width: 0; }

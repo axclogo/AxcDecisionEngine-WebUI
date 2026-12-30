@@ -8,7 +8,7 @@ try {
     console.log('Chromium is missing; installing the Playwright Chromium browser…');
     execFileSync('npx', ['playwright', 'install', 'chromium'], { cwd: process.cwd(), stdio: 'inherit' });
   }
-  console.log('Running real-browser fixture acceptance tests (Vite only, no FastAPI/SQLite)…');
+  console.log('Running browser acceptance tests against a fresh reference host (FastAPI + SQLite + engine)…');
   execFileSync('npx', ['playwright', 'test', '--config=playwright.config.ts'], { cwd: process.cwd(), stdio: 'inherit' });
 } catch (error) {
   if (typeof error.status === 'number') process.exitCode = error.status;

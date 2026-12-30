@@ -4,8 +4,10 @@
 This module computes aggregate/lookup/trend snapshots only. Compilation, planning,
 expression/script execution and deciding stay with the real Python engine.
 本模块仅计算 aggregate/lookup/trend 快照；编译、规划、表达式/脚本执行与决策仍由
-真实 Python 引擎完成。Preconditions, lag and plugin-provider I/O are not simulated.
-不模拟前置条件、延迟及插件 provider I/O。
+真实 Python 引擎完成。Preconditions, lag and plugin-provider I/O are not simulated; only `near` windows
+are trimmed (`current`, `previous` and unbounded windows accumulate all history), and trends support count and sum.
+不模拟前置条件、延迟及插件 provider I/O；仅裁剪 `near` 窗口（`current`、`previous` 与不限窗口累计全部历史），
+趋势只支持次数与求和。
 
 State and trace commit atomically; cancelled requests never advance stored state.
 Ingest calls are serialized to avoid lost updates.
@@ -15,22 +17,26 @@ from __future__ import annotations
 
 import copy
 import threading
-import time
-from typing import TYPE_CHECKING, Any
+from functools import partial
+from typing import TYPE_CHECKING
 
-from .script_runtime import Deadline, OperationCancelled
+from .catalog import provider_output
+from .engine_rules import (aggregate_snapshot, duration_seconds, lookup_snapshot, no_data_snapshot, sample_value,
+                           series_points, trend_snapshot, uses_series)
+from .protocol import APIProblem, issue, parse_time, stale_issue
+from .script_runtime import Deadline
+from .store import Store
 
 if TYPE_CHECKING:
-    from .service import DecisionService
+    from .decisions import DecisionRunner
+    from .gate import HostState
 
 MAX_STATE_ENTRIES = 5000
-UNITS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400, "week": 604800,
-         "month": 2592000, "quarter": 7776000, "year": 31536000}
 
 
 class DemoRuntime:
-    def __init__(self, service: DecisionService) -> None:
-        self.service = service
+    def __init__(self, state: HostState, runner: DecisionRunner) -> None:
+        self.state, self.runner = state, runner
         self._lock = threading.Lock()
 
     def _acquire(self, deadline: Deadline | None) -> None:
@@ -47,15 +53,6 @@ class DemoRuntime:
     @staticmethod
     def _empty_group(key: dict) -> dict:
         return {"key": key, "entries": []}
-
-    @staticmethod
-    def _sample(definition: dict, plan_item: dict, decided_at: str, **values: Any) -> dict:
-        sample = {"status": "ok", "watermark": decided_at, "includesCurrent": True, **values}
-        # Lookup plans do not carry a definition hash; stateful kinds do.
-        # lookup 计划不携带定义哈希；有状态类型则携带。
-        if "definitionHash" in plan_item:
-            sample["definitionHash"] = plan_item["definitionHash"]
-        return sample
 
     def _advance(self, definition: dict, state: dict, event_code: str, record: dict,
                  decided_at: str) -> None:
@@ -78,85 +75,90 @@ class DemoRuntime:
             # 每个事件一个桶即可满足 Demo 简单序列；最新桶含当前值，旧桶为零。
             state.setdefault("groups", {}).setdefault(str(key), {"key": key, "total": 0})
             group = state["groups"][str(key)]
-            value = record.get(scope.get("target")) if scope.get("target") else 0
-            group["total"] = group.get("total", 0) + (value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0)
-            group["current"] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+            if scope["function"] == "count":
+                value = 1
+            elif scope["function"] == "sum":
+                target = record.get(scope.get("target"))
+                value = target if isinstance(target, (int, float)) and not isinstance(target, bool) else 0
+            else:
+                raise APIProblem(422, "实时模拟的趋势只支持次数与求和", [
+                    issue("type", ["spec", "scope", "function"], expected="count|sum", actual=scope["function"])])
+            group["total"] = group.get("total", 0) + value
+            group["current"] = value
 
     @staticmethod
-    def _points(spec: dict) -> int:
-        return max(1, int(spec["range"]["count"] * UNITS[spec["range"]["unit"]] /
-                           (spec["interval"]["count"] * UNITS[spec["interval"]["unit"]])))
-
+    def _order_key(data_type: str | None):
+        """Ordering for max/min: datetimes compare as instants, dates and numbers by value.
+        max/min 的排序：日期时间按时刻比较，日期与数字按值比较。"""
+        if data_type == "datetime":
+            return lambda item: parse_time(item).timestamp()
+        return lambda item: item
     def _snapshot_value(self, definition: dict, state: dict, plan_item: dict,
                         record: dict, decided_at: str) -> dict:
-        from .service import APIProblem, issue, parse_time
-
+        """The variable's value for this event from the stored state, which already counts the event itself.
+        The snapshot shapes come from engine_rules. / 由已含当前事件的状态得出取值；快照形状取自 engine_rules。"""
         kind, spec = definition["kind"], definition["spec"]
+        definition_hash = plan_item.get("definitionHash")
         if kind == "lookup":
             provider, config = spec["provider"], spec["config"]
-            # Fixed Demo providers: rules risk is stable and membership follows
-            # its configured source. No network or fabricated engine trace.
+            # Fixed Demo providers: rules risk is stable and membership follows its source; no network calls.
             # 固定 Demo provider：规则风险分稳定，会员跟随配置数据源；无网络调用。
             if provider == "risk":
-                value = 88
-            elif provider == "membership":
-                value = "gold" if config.get("source") == "crm" else "legacy"
-            else:
-                output = self.service.host["providers"][provider]["outputType"]
-                data_type = output.get("map", {}).get(
-                    config.get(output.get("byConfigKey")), output.get("default", output))["type"]
-                value = {"string": "", "number": 0, "boolean": False, "array": [], "enum": "",
-                         "date": "", "datetime": ""}[data_type]
-            return self._sample(definition, plan_item, decided_at, value=value)
+                return lookup_snapshot(88)
+            if provider == "membership":
+                return lookup_snapshot("gold" if config.get("source") == "crm" else "legacy")
+            return lookup_snapshot(sample_value(provider_output(self.state.host, provider, config)))
         if kind == "aggregate":
             key = self._group_key(record, spec.get("groupBy", []))
-            group = state.get("groups", {}).get(str(key), {"key": key, "entries": []})
-            entries = group["entries"]
+            entries = state.get("groups", {}).get(str(key), {"entries": []})["entries"]
             window = spec.get("window", {})
             if window.get("type") == "near":
-                seconds = window["count"] * UNITS[window["unit"]]
-                cutoff = parse_time(decided_at).timestamp() - seconds
+                cutoff = parse_time(decided_at).timestamp() - duration_seconds(window)
                 entries = [entry for entry in entries if parse_time(entry["at"]).timestamp() > cutoff]
             function = spec["function"]
             values = [entry["value"] for entry in entries]
+            snapshot = partial(aggregate_snapshot, function, definition_hash, decided_at, True)
             if function == "count":
-                value = len(entries)
-            elif function == "sum":
-                value = sum(item for item in values if isinstance(item, (int, float)) and not isinstance(item, bool))
-            elif function == "distinct":
-                value = len({str(item) for item in values})
-            elif function == "last":
-                value = values[-1] if values else None
-            elif function == "top_n":
+                return snapshot(value=len(entries))
+            if function == "sum":
+                return snapshot(value=sum(item for item in values if isinstance(item, (int, float)) and not isinstance(item, bool)))
+            if function == "distinct":
+                # The current event is in the window, so its value has been seen. / 当前事件已在窗口内，其值已出现。
+                return snapshot(value=len({str(item) for item in values}), current_seen=True)
+            if function == "top_n":
                 counts: dict[str, int] = {}
                 for item in values:
                     counts[str(item)] = counts.get(str(item), 0) + 1
-                limit = spec.get("topN", window.get("topN", 10))
-                value = sorted(counts, key=lambda item: (-counts[item], item))[:limit]
-            else:
-                raise APIProblem(422, "实时模拟不支持该聚合函数", [
-                    issue("type", ["spec", "function"], expected="count|sum|distinct|last|top_n")])
-            return self._sample(definition, plan_item, decided_at, value=value)
+                ranked = sorted(counts, key=lambda item: (-counts[item], item))[:spec["topN"]]
+                return snapshot(value=[{"value": item, "count": counts[item]} for item in ranked],
+                                current_count=counts.get(str(record.get(spec.get("target"))), 0))
+            present = [item for item in values if item is not None and not isinstance(item, bool)]
+            if function == "last":
+                return snapshot(value=values[-1]) if values and values[-1] is not None else no_data_snapshot(definition_hash, decided_at)
+            if function in {"max", "min", "avg"}:
+                if not present:
+                    return no_data_snapshot(definition_hash, decided_at)
+                if function == "avg":
+                    return snapshot(total=sum(present), count=len(present))
+                order = self._order_key(self.state.host["fields"].get(spec["target"], {}).get("dataType"))
+                return snapshot(value=(max if function == "max" else min)(present, key=order))
+            raise APIProblem(422, "实时模拟不支持该聚合函数", [
+                issue("type", ["spec", "function"], expected="count|sum|distinct|last|top_n|max|min|avg")])
         if kind == "trend":
-            scope = spec["scope"]
-            key = self._group_key(record, scope.get("groupBy", []))
-            group = state.get("groups", {}).get(str(key), {"key": key, "total": 0, "current": 0})
-            if spec["algorithm"] in {"mom", "yoy"}:
-                return self._sample(definition, plan_item, decided_at,
-                                    current=group.get("total", 0), previous=0)
-            series = [0] * self._points(spec)
-            series[-1] = group.get("current", 0)
-            return self._sample(definition, plan_item, decided_at, series=series)
-        # Never silently substitute sample data for unsupported realtime kinds.
-        # 不静默用样例数据替代不支持的实时类型。
+            key = self._group_key(record, spec["scope"].get("groupBy", []))
+            group = state.get("groups", {}).get(str(key), {"total": 0, "current": 0})
+            if uses_series(spec):
+                series = [0] * series_points(spec)
+                series[-1] = group.get("current", 0)
+                return trend_snapshot(spec, definition_hash, decided_at, True, series=series)
+            return trend_snapshot(spec, definition_hash, decided_at, True, current=group.get("total", 0), previous=0)
+        # Never silently substitute sample data for unsupported realtime kinds. / 不静默用样例数据替代不支持的类型。
         raise APIProblem(422, "实时模拟仅支持 aggregate、lookup、trend 变量", [
             issue("type", ["kind"], expected="aggregate|lookup|trend", actual=kind)])
 
     def ingest(self, data: dict, deadline: Deadline | None = None) -> dict:
-        from .service import APIProblem, stale_issue
-        from .store import Store
-
-        self.service.initialize()
+        """Decides one realtime event: advances the variable state, decides with it and stores both together.
+        实时决策一条事件：推进变量状态、据此决策，并与回溯一起存储。"""
         if not isinstance(data, dict):
             raise APIProblem(422, "实时接入请求必须是对象", [
                 {"code": "type", "path": [], "params": {"expected": "object"}}])
@@ -164,17 +166,19 @@ class DemoRuntime:
             # Realtime snapshots are owned by this module, never by the client.
             # 实时快照由本模块计算，绝不接受客户端手填。
             raise APIProblem(422, "实时接入不允许手填变量快照", [
-                {"code": "lockedField", "path": ["snapshotVariables"], "params": {}}])
+                {"code": "unknownKey", "path": ["snapshotVariables"], "params": {"key": "snapshotVariables"}}])
         if deadline is not None:
             deadline.check()
         self._acquire(deadline)
         try:
             if deadline is not None:
                 deadline.check()
-            event_code, record, include_draft, _, decided_at = self.service._validate_simulation(data)
-            definitions = self.service.store.variable_definitions()
-            baseline_host = copy.deepcopy(self.service.host)
-            states = self.service.store.demo_states()
+            event_code, record, _, _, decided_at = self.runner.read_input(data)
+            # State, snapshots and trace share this one decision time. / 状态、快照与回溯共用同一决策时刻。
+            data = {**data, "decidedAt": decided_at}
+            definitions = self.state.store.variable_definitions()
+            baseline_host = copy.deepcopy(self.state.host)
+            states = self.state.store.demo_states()
             candidate = copy.deepcopy(states)
             for definition in definitions:
                 candidate.setdefault(definition["code"], {})
@@ -195,13 +199,8 @@ class DemoRuntime:
                 # 并发目录/变量编辑会使快照失效；同时回滚回溯与状态，避免复活旧状态。
                 if Store.catalog(conn) != baseline_host or Store._variables(conn) != definitions:
                     raise APIProblem(409, "实时计算期间定义已变化，请重试", [stale_issue()])
-                self.service.store.save_demo_state(conn, candidate, decided_at)
+                self.state.store.save_demo_state(conn, candidate, decided_at)
 
-            detail = self.service.run_simulation(
-                data, deadline, snapshot_provider=snapshot, before_persist=persist,
-            )
-            return detail
-        except OperationCancelled:
-            raise
+            return self.runner.decide(data, deadline, snapshots=snapshot, live=True, before_persist=persist)
         finally:
             self._lock.release()

@@ -7,12 +7,23 @@
       "description": "按用户统计近期订单量",
       "kind": "aggregate",
       "spec": {
-        "events": ["order"],
+        "events": [
+          "order"
+        ],
         "precondition": null,
-        "groupBy": ["user"],
+        "groupBy": [
+          "user"
+        ],
         "function": "count",
-        "window": { "type": "near", "count": 30, "unit": "day" },
-        "maxLag": { "count": 3, "unit": "day" }
+        "window": {
+          "type": "near",
+          "count": 30,
+          "unit": "day"
+        },
+        "maxLag": {
+          "count": 3,
+          "unit": "day"
+        }
       }
     },
     {
@@ -23,18 +34,34 @@
       "kind": "trend",
       "spec": {
         "scope": {
-          "events": ["order"],
+          "events": [
+            "order"
+          ],
           "precondition": null,
-          "groupBy": ["user"],
+          "groupBy": [
+            "user"
+          ],
           "function": "sum",
           "target": "amount"
         },
         "algorithm": "half",
-        "range": { "count": 30, "unit": "day" },
-        "interval": { "count": 1, "unit": "day" },
-        "thresholds": { "up": 20, "down": 20 },
+        "range": {
+          "count": 30,
+          "unit": "day"
+        },
+        "interval": {
+          "count": 1,
+          "unit": "day"
+        },
+        "thresholds": {
+          "up": 20,
+          "down": 20
+        },
         "minTotal": 100,
-        "maxLag": { "count": 2, "unit": "hour" }
+        "maxLag": {
+          "count": 2,
+          "unit": "hour"
+        }
       }
     },
     {
@@ -45,9 +72,14 @@
       "kind": "lookup",
       "spec": {
         "provider": "risk",
-        "config": { "model": "rules" },
+        "config": {
+          "model": "rules"
+        },
         "key": "user",
-        "onMissing": { "mode": "default", "value": 0 }
+        "onMissing": {
+          "mode": "default",
+          "value": 0
+        }
       }
     }
   ],
@@ -63,13 +95,31 @@
       "condition": {
         "combinator": "and",
         "not": false,
-        "rules": [{ "field": "amount", "operator": ">=", "value": 1000 }]
+        "rules": [
+          {
+            "field": "amount",
+            "operator": ">=",
+            "value": 1000
+          }
+        ]
       },
       "plugin": null,
-      "outputs": { "labels": ["high_value"], "decision": "PENDING", "interrupt": true },
+      "outputs": {
+        "labels": [
+          "high_value"
+        ],
+        "decision": "PENDING",
+        "interrupt": true
+      },
       "branches": null,
       "else": null,
-      "frequency": { "key": "user", "window": { "count": 1, "unit": "day" } },
+      "frequency": {
+        "key": "user",
+        "window": {
+          "count": 1,
+          "unit": "day"
+        }
+      },
       "pluginCall": null
     },
     {
@@ -83,14 +133,196 @@
       "condition": {
         "combinator": "and",
         "not": false,
-        "rules": [{ "field": "amount", "operator": ">=", "value": 0 }]
+        "rules": [
+          {
+            "field": "amount",
+            "operator": ">=",
+            "value": 0
+          }
+        ]
       },
       "plugin": null,
-      "outputs": { "labels": ["order_received"], "decision": "PASS", "interrupt": false },
+      "outputs": {
+        "labels": [
+          "order_received"
+        ],
+        "decision": "PASS",
+        "interrupt": false
+      },
       "branches": null,
       "else": null,
       "frequency": null,
       "pluginCall": null
+    },
+    {
+      "code": "risky_channel_order",
+      "name": "高风险渠道订单",
+      "description": "中等金额且来自网页端或频繁下单的用户，转人工复核",
+      "event": "order",
+      "status": "draft",
+      "priority": 20,
+      "mode": "normal",
+      "condition": {
+        "combinator": "and",
+        "not": false,
+        "rules": [
+          {
+            "field": "amount",
+            "operator": ">=",
+            "value": 500
+          },
+          {
+            "combinator": "or",
+            "not": false,
+            "rules": [
+              {
+                "field": "channel",
+                "operator": "=",
+                "value": "web"
+              },
+              {
+                "field": "order_count_30d",
+                "operator": ">=",
+                "value": 3
+              }
+            ]
+          }
+        ]
+      },
+      "plugin": null,
+      "outputs": {
+        "labels": [
+          "risky_channel"
+        ],
+        "decision": "PENDING",
+        "interrupt": false
+      },
+      "branches": null,
+      "else": null,
+      "frequency": null,
+      "pluginCall": null
+    },
+    {
+      "code": "order_tier",
+      "name": "订单分级",
+      "description": "按金额与渠道分级：大额拒绝，App 中额订单直接通过，其余只打标签",
+      "event": "order",
+      "status": "draft",
+      "priority": 50,
+      "mode": "branches",
+      "condition": null,
+      "plugin": null,
+      "outputs": null,
+      "branches": [
+        {
+          "condition": {
+            "combinator": "and",
+            "not": false,
+            "rules": [
+              {
+                "field": "amount",
+                "operator": ">=",
+                "value": 5000
+              }
+            ]
+          },
+          "outputs": {
+            "labels": [
+              "huge_amount"
+            ],
+            "decision": "REJECT",
+            "interrupt": false
+          }
+        },
+        {
+          "condition": {
+            "combinator": "and",
+            "not": false,
+            "rules": [
+              {
+                "field": "amount",
+                "operator": ">=",
+                "value": 200
+              },
+              {
+                "field": "channel",
+                "operator": "=",
+                "value": "app"
+              }
+            ]
+          },
+          "outputs": {
+            "labels": [
+              "app_mid_amount"
+            ],
+            "decision": "PASS",
+            "interrupt": false
+          }
+        }
+      ],
+      "else": {
+        "outputs": {
+          "labels": [
+            "normal_order"
+          ],
+          "decision": null,
+          "interrupt": false
+        }
+      },
+      "frequency": null,
+      "pluginCall": null
+    }
+  ],
+  "events": [
+    {
+      "note": "大额：命中高价值订单并中断后续策略",
+      "eventCode": "order",
+      "eventRecord": {
+        "user": "u-1001",
+        "amount": 1680,
+        "channel": "app",
+        "region": "shanghai"
+      }
+    },
+    {
+      "note": "网页端中额：命中高风险渠道（或条件第一项满足），分级走 Else",
+      "eventCode": "order",
+      "eventRecord": {
+        "user": "u-2002",
+        "amount": 680,
+        "channel": "web",
+        "region": "beijing"
+      }
+    },
+    {
+      "note": "App 小额：高风险渠道因金额不足短路，分级命中 Else if 1",
+      "eventCode": "order",
+      "eventRecord": {
+        "user": "u-3003",
+        "amount": 300,
+        "channel": "app",
+        "region": "hangzhou"
+      }
+    },
+    {
+      "note": "门店小额：所有条件都不满足，分级走 Else",
+      "eventCode": "order",
+      "eventRecord": {
+        "user": "u-3003",
+        "amount": 80,
+        "channel": "store",
+        "region": "hangzhou"
+      }
+    },
+    {
+      "note": "同一用户第 3 单：30 天下单次数达到 3，高风险渠道经由变量命中",
+      "eventCode": "order",
+      "eventRecord": {
+        "user": "u-3003",
+        "amount": 520,
+        "channel": "store",
+        "region": "hangzhou"
+      }
     }
   ]
 }

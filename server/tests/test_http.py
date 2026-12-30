@@ -13,7 +13,9 @@ from unittest.mock import patch
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
-from server.service import APIProblem, DecisionService, rfc3339
+from server.engine import get_engine
+from server.protocol import APIProblem, rfc3339
+from server.service import DecisionService
 from server.store import Store
 
 
@@ -59,8 +61,8 @@ class HTTPRouteTest(unittest.TestCase):
 
     def setUp(self):
         self.service = DecisionService(Store(":memory:"))
-        self.addCleanup(self.service.store.close)
         self.service.initialize()
+        self.addCleanup(self.service.store.close)
         self.service_patch = patch.object(self.app_module, "service", self.service)
         self.service_patch.start()
         self.client = TestClient(self.app_module.app, raise_server_exceptions=False)
@@ -181,13 +183,13 @@ class HTTPRouteTest(unittest.TestCase):
         self.assertEqual(streamed.json()["issues"][0]["code"], "tooLarge")
 
     def test_422_without_explicit_issues_still_has_issues(self):
-        with patch.object(self.service, "catalog", side_effect=APIProblem(422, "bad")):
+        with patch.object(self.service.catalog, "get", side_effect=APIProblem(422, "bad")):
             response = self.client.get("/api/catalog")
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["issues"], [{"code": "invalid", "path": [], "params": {}}])
 
     def test_unexpected_exception_is_logged_and_returns_generic_500(self):
-        with patch.object(self.service, "catalog", side_effect=RuntimeError("secret database password")):
+        with patch.object(self.service.catalog, "get", side_effect=RuntimeError("secret database password")):
             with self.assertLogs(self.app_module.logger, level="ERROR") as logs:
                 response = self.client.get("/api/catalog")
         self.assertEqual(response.status_code, 500)
@@ -196,13 +198,22 @@ class HTTPRouteTest(unittest.TestCase):
         self.assertIn("secret database password", "\n".join(logs.output))
 
     def test_only_structured_engine_input_becomes_422(self):
-        with patch.object(self.service, "_validate_variable", side_effect=RuntimeError("internal secret")):
+        with patch.object(self.service.gate, "validate_variable", side_effect=RuntimeError("internal secret")):
             with self.assertLogs(self.app_module.logger, level="ERROR"):
                 response = self.client.post("/api/variables", json=aggregate())
         self.assertEqual(response.status_code, 500)
         self.assertNotIn("secret", response.text)
         structured = ValueError(json.dumps({"kind": "engineInput", "code": "badInput", "detail": "bad field"}))
-        with patch.object(self.service, "_issues", side_effect=structured):
+        engine = get_engine()
+
+        class RejectingEngine:
+            """The real engine, except that variable validation fails with a structured engineInput error."""
+            def __getattr__(self, name):
+                return getattr(engine, name)
+
+            def validate_variable(self, *args):
+                raise structured
+        with patch("server.gate.get_engine", return_value=RejectingEngine()):
             response = self.client.post("/api/variables", json=aggregate())
         self.assertEqual(response.status_code, 422, response.text)
         self.assertEqual(response.json()["issues"][0]["code"], "engineInput")
@@ -212,7 +223,7 @@ class HTTPRouteTest(unittest.TestCase):
         lock = threading.Lock()
         active = 0
         maximum = 0
-        original = self.service.run_simulation
+        original = self.service.decisions.decide
 
         def overlapping(data, deadline=None):
             nonlocal active, maximum
@@ -235,7 +246,7 @@ class HTTPRouteTest(unittest.TestCase):
             self.assertEqual(self.client.get("/api/variables").status_code, 200)
             return response.json()["eventId"]
 
-        with patch.object(self.service, "run_simulation", side_effect=overlapping):
+        with patch.object(self.service.decisions, "decide", side_effect=overlapping):
             with ThreadPoolExecutor(max_workers=10) as pool:
                 event_ids = list(pool.map(run, range(10)))
         self.assertEqual(maximum, 10)
@@ -250,7 +261,7 @@ class HTTPRouteTest(unittest.TestCase):
         barrier = threading.Barrier(10)
         lock = threading.Lock()
         active = maximum = 0
-        original = self.service._run_tests
+        original = self.service.gate.run_tests
         definition = script("parallel_script")
         definition["spec"]["code"] = "function run(input) { return input.amount; }"
         definition["spec"]["tests"] = [{"inputs": {"amount": 2}, "expected": 2} for _ in range(20)]
@@ -273,7 +284,7 @@ class HTTPRouteTest(unittest.TestCase):
             self.assertTrue(all(item["pass"] for item in response.json()))
             self.assertEqual(self.client.get("/api/variables").status_code, 200)
 
-        with patch.object(self.service, "_run_tests", side_effect=overlapping):
+        with patch.object(self.service.gate, "run_tests", side_effect=overlapping):
             with ThreadPoolExecutor(max_workers=10) as pool:
                 list(pool.map(run, range(10)))
         self.assertEqual(maximum, 10)
@@ -327,7 +338,7 @@ class HTTPRouteTest(unittest.TestCase):
 
     def test_disconnect_cancels_script_save_and_releases_worker_without_write(self):
         started, finished = threading.Event(), threading.Event()
-        original = self.service._run_tests
+        original = self.service.gate.run_tests
 
         def observed(*args, **kwargs):
             started.set()
@@ -336,7 +347,7 @@ class HTTPRouteTest(unittest.TestCase):
             finally:
                 finished.set()
 
-        with patch.object(self.service, "_run_tests", side_effect=observed):
+        with patch.object(self.service.gate, "run_tests", side_effect=observed):
             elapsed = self._disconnect_request("/api/variables", script(loops=20), started)
         # Allow scheduling margin around the unchanged 2s stop budget.
         # 为未改变的 2 秒停止预算预留调度余量。
@@ -349,7 +360,7 @@ class HTTPRouteTest(unittest.TestCase):
 
     def test_disconnect_cancels_standalone_script_tests(self):
         started, finished = threading.Event(), threading.Event()
-        original = self.service._run_tests
+        original = self.service.gate.run_tests
 
         def observed(*args, **kwargs):
             started.set()
@@ -358,7 +369,7 @@ class HTTPRouteTest(unittest.TestCase):
             finally:
                 finished.set()
 
-        with patch.object(self.service, "_run_tests", side_effect=observed):
+        with patch.object(self.service.gate, "run_tests", side_effect=observed):
             elapsed = self._disconnect_request("/api/variables/_script-tests", {"definition": script(loops=20)}, started)
         self.assertLess(elapsed, 1.8)
         self.assertTrue(finished.is_set())
@@ -412,9 +423,9 @@ class HTTPRouteTest(unittest.TestCase):
             "outputs": {"labels": ["plugin"], "decision": "PASS", "interrupt": False},
             "branches": None, "else": None, "frequency": None, "pluginCall": "eager",
         }
-        self.service.create_strategy(strategy)
-        self.service.set_status("http_plugin", "online")
-        with patch("server.service.get_engine", return_value=EngineProxy()):
+        self.service.strategies.create(strategy)
+        self.service.strategies.set_status("http_plugin", "online")
+        with patch("server.decisions.get_engine", return_value=EngineProxy()):
             elapsed = self._disconnect_request("/api/simulation", simulation(), started)
         self.assertLess(elapsed, 1.8)
         with self.service.store.connection() as conn:

@@ -29,7 +29,7 @@ try {
       '@axclogo/decision-workbench': `file:${workbench}`,
       '@axclogo/decision-engine': `file:${engine}`,
       '@axclogo/uikit': `file:${uikit}`,
-      '@axclogo/eval': '0.4.0',
+      '@axclogo/eval': '0.6.0',
       '@douyinfe/semi-ui': '2.79.0',
       '@tanstack/react-query': '^5.108.4', react: '^18.3.1', 'react-dom': '^18.3.1',
     },

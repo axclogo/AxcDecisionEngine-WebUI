@@ -73,7 +73,7 @@ class QuickJSRuntime:
             import quickjs  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "未安装 QuickJS 脚本运行时。请执行 python -m pip install -r server/requirements.txt。"
+                "未安装 QuickJS 脚本运行时。请执行 uv pip install --python .venv/bin/python -r server/requirements.txt。"
             ) from exc
 
     @contextmanager
@@ -102,12 +102,18 @@ class QuickJSRuntime:
             return {"status": "timeout", "elapsedMs": 0}
         ctx = quickjs.Context()
         ctx.set_memory_limit(MAX_MEMORY_BYTES)
-        # QuickJS has no I/O APIs; remove host-like globals so scripts cannot assume
-        # Node.js or browser capabilities.
-        # QuickJS 无 I/O 接口；移除宿主风格全局变量，避免脚本假定 Node.js 或浏览器能力。
+        # Same sandbox as the engine: no clock, randomness or host-like I/O globals, so results are deterministic.
+        # 与引擎沙箱一致：无时钟、随机数及宿主式 I/O 全局变量，结果可复现。
         ctx.eval(
-            "for (const name of ['process','require','fetch','XMLHttpRequest','WebSocket',"
-            "'Worker','importScripts','Deno','Bun','console','print']) globalThis[name] = undefined;"
+            "(function () {"
+            " const deny = function () { throw new Error('sandbox: clock, randomness and I/O are unavailable'); };"
+            " const Clock = function () { throw new Error('sandbox: clock is unavailable'); };"
+            " Clock.now = Clock.UTC = Clock.parse = deny;"
+            " Object.defineProperty(globalThis, 'Date', { value: Clock, writable: false, configurable: false });"
+            " Math.random = deny;"
+            " for (const name of ['process','require','fetch','XMLHttpRequest','WebSocket','Worker','importScripts',"
+            "'Deno','Bun','console','print','setTimeout','setInterval']) globalThis[name] = undefined;"
+            "})();"
         )
         self._check(deadline)
         payload = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), allow_nan=False)

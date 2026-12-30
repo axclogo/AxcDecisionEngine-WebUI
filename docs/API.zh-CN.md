@@ -156,6 +156,8 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
 }
 ```
 
+### `GET /api/strategies/_definitions`
+查询参数：`event`（可选，省略时返回全部）。返回完整策略定义 `Strategy[]`；策略编辑器与事件模拟用它一次取得同事件策略，避免逐条请求。引擎不可用时返回 503 envelope。
 ### `POST /api/strategies`
 
 请求体为完整 `Strategy`。**请求中的 `status` 被忽略，创建后一律保存为 `draft`**；`priority` 使用请求值。返回 `201` 和 `StrategyRecord`：
@@ -214,9 +216,11 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
    ```
 
 2. 创建/更新策略，以“候选策略 + 同事件全部已保存策略”调用 `validate_decision_set`。
-3. 更新变量成功后并不立即提交：计算传递依赖闭包，对全部受影响变量调用 `validate_variable`，对引用它的策略所在事件调用 `validate_decision_set`。问题加上 `["affected", "<被影响编码>", ...]` 前缀后返回 `422`，整个事务回滚。
-4. 修改状态/优先级时同样先校验后写入。
-5. 编码重复返回 `409`；结构、锁定、引擎校验、测试失败返回 `422`；资源不存在返回 `404`。
+3. 更新变量成功后并不立即提交：按已保存定义计算传递依赖闭包，用更新后的定义对全部受影响变量调用 `validate_variable`，对引用它们的策略所在事件调用 `validate_decision_set`；任一问题都使整个写入回滚并返回 `422`。
+4. 修改状态/优先级时同样先校验后写入；优先级范围取自引擎 `PROTOCOL_CONSTANTS.limits.strategyPriority`。
+
+**问题路径**：写接口返回的问题，路径一律相对于**本次写入的请求体**（例如策略的 `["outputs", "decision"]`、字段的 `["dataType"]`；字段或事件条目本身的问题落在 `["code"]`）。写入波及的**其他**定义的问题加前缀 `["affected", "<其编码>", ...]`，其后的路径相对该定义。客户端据此把前者标在表单字段上、把后者列入问题列表，不需要知道宿主内部如何组织校验集合。
+5. 编码重复返回 `409`；校验期间数据被并发修改返回 `409`（问题码 `staleData`，刷新后重试）；结构、锁定、引擎校验、测试失败返回 `422`；资源不存在返回 `404`。
 
 ## 5. 模拟试跑
 
@@ -264,10 +268,13 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
 
 参考宿主没有真实计算方或取值方。未手填时，按 `plan.variables` 提供：
 
-- 累计：`{ status: "ok", value: 0, watermark: decidedAt, includesCurrent: false, definitionHash }`；`last` 使用 `{ status: "none", watermark, definitionHash }`；`top_n` 的 `value` 为 `[]`。
+- 累计：`{ status: "ok", value: 0, watermark: decidedAt, includesCurrent: false, definitionHash }`；`distinct` 另带 `currentSeen: false`；`top_n` 的 `value` 为 `[]`（元素形如 `{ value, count }`），另带 `currentCount: 0`；`last`、`max`、`min`、`avg` 使用 `{ status: "none", watermark, definitionHash }`（还没有数据，只能带这三个键）。`avg` 有数据时不传 `value`，而是传 `sum` 与 `count`（`count ≥ 1`），以便引擎把当前事件并入平均值。
 - 趋势序列算法：长度 n 的全 0 `series`；环比/同比：`current: 0, previous: 0`；其余公共键同累计。
-- 静态：按解析后的输出类型给零值（`string ""`、`number 0`、`boolean false`、`array []`，其他类型为空字符串），`{ status: "ok", value }`。
+- 静态：按解析后的输出类型给示例值（`string ""`、`number 0`、`boolean false`、`array []`、`enum` 第一个选项、`date "1970-01-01"`、`datetime "1970-01-01T00:00:00Z"`），`{ status: "ok", value }`。
 - `definitionHash` 使用 `plan.variables` 中的值。
+- 这些形状是引擎尚未公开的规则，参考宿主只在 `server/engine_rules.py` 保存一份（见 [引擎接口请求](ENGINE-REQUESTS.md)）。
+
+**频控**：宿主按 `plan.frequency` 查询每条频控策略的键值在其窗口内是否已执行过，作为 `frequencyExecuted` 传给引擎；被跳过的策略结论为 `skipped`、原因 `frequency`。实时接入（`/api/demo/ingest`）把结果中的 `frequencyMarks` 写入 `frequency_marks` 表，到窗口结束前同一键值不再执行；模拟试跑读取频控状态但不写入，不消耗真实流量的频控额度。
 
 插件不执行真实调用，按 `server/fixtures/plugins.json` 返回固定答复；没有 fixture 的插件返回失败，策略按引擎语义记为报错。引擎每次暂停后宿主恰好回复每个 `requestId` 一次，直到 `done`。
 
@@ -280,7 +287,7 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
 | 参数 | 说明 |
 | --- | --- |
 | `page` / `pageSize` | 分页 |
-| `from` / `to` | 带时区 RFC 3339，`from < to` |
+| `from` / `to` | 带时区 RFC 3339，`from < to`；SDK 发送的 `to` 包含其整秒（`.999`），因此跨度须短于 3 天 |
 | `eventCode` / `eventId` / `decision` | 精确匹配 |
 | `hit` / `incomplete` | boolean |
 
@@ -304,13 +311,13 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
 
 ## 7. 错误 envelope
 
-所有非 2xx 响应均为：
+除 499（客户端已断开，无响应体）外，所有非 2xx 响应均为：
 
 ```json
 { "error": "人类可读错误", "issues": [{ "code": "type", "path": ["spec"], "params": { "expected": "object" } }] }
 ```
 
-`issues` 在 422 响应中始终存在，其他状态可按契约省略。`Issue.path` 为字符串/整数数组，`params` 永远为对象。422 用于请求形状、校验、锁定、测试和影响面问题；404 用于不存在；409 用于重复编码、引用冲突、非法删除/状态操作；408 表示操作被取消或超时；500 为不含内部堆栈的通用错误。客户端主动断开时服务端返回 499。参考宿主未实现鉴权，`actor` 固定为 `reference`。
+`issues` 在 422 响应中始终存在，其他状态可按契约省略。`Issue.path` 为字符串/整数数组，`params` 永远为对象。422 用于请求形状、校验、锁定、测试和影响面问题；404 用于不存在；409 用于重复编码、引用冲突、非法删除/状态操作，以及校验期间数据被并发修改（`staleData`）；408 表示操作被取消或超时；500 为不含内部堆栈的通用错误。客户端主动断开时服务端返回 499。参考宿主未实现鉴权，`actor` 固定为 `reference`。
 
 ## 8. 数据与运行
 
@@ -324,43 +331,107 @@ SDK 启动时严格比较 `protocolVersion` 与 `engine.PROTOCOL_VERSION`，再�
 
 ## 9. SDK 嵌入与运行
 
-SDK 只提供浏览器侧能力：宿主负责初始化引擎、实现 HTTP Client、提供持久化与决策执行。npm tarball 不包含 `server/`；参考宿主可单独获取源码。
+SDK 只提供浏览器侧能力。下表是 SDK 与宿主的职责划分，SDK 不替宿主做表中右列的任何决定：
+
+| SDK 负责 | 宿主负责 |
+| --- | --- |
+| `DecisionProvider`：校验引擎与宿主目录、加载变量定义、提供上下文 | 初始化引擎 WASM 与（使用插件时）Eval WASM |
+| 变量、策略、模拟、回溯页面与编辑器 | 实现 HTTP API（可直接用 `createHttpClient` 对接第 1–8 章路由）、鉴权、持久化、决策执行 |
+| `createHttpClient`、协议类型、`adaptDecisionEngine` | 路由：通过 `NavProvider` 把变量、策略的打开与返回映射到自己的路由；不提供时页面在原地打开记录，并隐藏跨页链接 |
+| 页面布局样式（`styles.css`） | Semi CSS、语言包（`LocaleProvider`）、主题（`body[theme-mode]`）、React Query 缓存（可选共享） |
+
+### 最小接入
 
 ```tsx
-import { createRoot } from 'react-dom/client';
-import { QueryClient } from '@tanstack/react-query';
+import { LocaleProvider } from '@douyinfe/semi-ui';
+import zhCN from '@douyinfe/semi-ui/lib/es/locale/source/zh_CN';
+import initEngine, * as engineModule from '@axclogo/decision-engine/web';
 import { createHttpClient } from '@axclogo/decision-workbench/client';
+import { adaptDecisionEngine } from '@axclogo/decision-workbench/core';
 import { DecisionProvider } from '@axclogo/decision-workbench/provider';
 import { VariablesPage } from '@axclogo/decision-workbench/variables';
+import '@douyinfe/semi-ui/dist/css/semi.min.css';
 import '@axclogo/decision-workbench/styles.css';
 
-// 宿主先初始化同版本 WASM，并显式适配 PROTOCOL_VERSION / PROTOCOL_CONSTANTS。
-const client = createHttpClient({ base: '/api/decision/studio' });
-const queryClient = new QueryClient();
+// 在渲染之外创建一次：每次渲染新建 client 会导致 Provider 重复校验目录。
+await initEngine();
+const engine = adaptDecisionEngine(engineModule);
+const client = createHttpClient({ base: '/api/decision/studio', credentials: 'include' });
 
-createRoot(document.getElementById('root')!).render(
-  <DecisionProvider client={client} engine={engine} queryClient={queryClient}>
-    <VariablesPage code="new" />
-  </DecisionProvider>,
+export const DecisionVariables = () => (
+  <LocaleProvider locale={zhCN}>
+    <DecisionProvider client={client} engine={engine}>
+      <VariablesPage />
+    </DecisionProvider>
+  </LocaleProvider>
 );
 ```
 
-根入口不导出页面。子路径入口包括 `/provider`、`/variables`、`/strategies`、`/simulation`、`/trace`、`/client`、`/core`、`/nav` 和 `/styles.css`。宿主通过 `NavContext` 将列表与编辑器跳转映射到自己的路由，并复用已初始化的 WASM 实例和 React Query `QueryClient`。
+- `adaptDecisionEngine(module)` 接收已初始化的引擎模块（web、node 或 bundler 入口均可），检查必需函数、`PROTOCOL_CONSTANTS` 与协议版本，返回类型化引擎；缺失时抛出指明缺失项的错误。它不负责初始化 WASM。
+- 根入口不导出页面。子路径入口：`/provider`、`/variables`、`/strategies`、`/simulation`、`/trace`、`/client`、`/core`、`/nav`、`/styles.css`，按需引入即可，各页面入口互不依赖。
+- `VariablesPage`、`StrategiesPage`、`TraceEventsPage` 默认 `presentation="overlay"`：列表常驻，新建/编辑用 UIKit `Dialog`，查看与回溯用 UIKit `Drawer`。需要整页编辑时传 `presentation="inline"`。
+- peer 依赖：`react`、`react-dom`、`@douyinfe/semi-ui`、`@douyinfe/semi-icons`、`@tanstack/react-query`、`@axclogo/uikit`，以及 UIKit 编辑器共用的 `@codemirror/*`（必须与 UIKit 使用同一份实例，SDK 不打包它们；`state`、`view`、`language` 的 peer 版本与 UIKit 锁定的版本一致）。`@axclogo/eval` 为可选 peer，仅在使用插件策略时需要。
 
-`VariablesPage`、`StrategiesPage` 和 `TraceEventsPage` 支持可选 `presentation="overlay"`：新建/编辑使用 UIKit `Dialog`，查看与回溯使用 UIKit `Drawer`。默认 `inline` 保持既有嵌入行为；Demo 使用 `overlay`。
+### 页面属性与路由
+| 页面 | 属性 | 说明 |
+| --- | --- | --- |
+| `VariablesPage` | `code` | 打开该变量的编辑器；宿主每次改变它时页面跟随。新建只由页面内的“新建”按钮发起，任何合法编码都可编辑 |
+| `StrategiesPage` | `code`、`event` | `code` 同上；`event` 为列表的事件筛选，宿主改变它时页面跟随，用户随后仍可改选 |
+| `SimulationPage` | `eventCode` | 预选事件；宿主改变它时页面跟随，用户随后仍可改选 |
+| `TraceEventsPage` | `eventId` | 打开该事件的回溯；宿主改变它时页面跟随 |
 
-当前 `AxcDecisionEngine` 导出 `protocolVersion()` / `protocolConstants()` 函数，而 SDK 接收属性形式的 `PROTOCOL_VERSION` / `PROTOCOL_CONSTANTS`。宿主必须显式适配：
+`NavProvider` 的值为 `DecisionNav = { variable(code?), strategy(code?) }`：页面打开记录时调用 `variable(code)` / `strategy(code)`，关闭时不带参数调用，宿主据此同步 URL。页面先在原地打开记录再通知宿主，宿主路由不回传 `code` 也能正常使用。回溯中的策略名称通过 `strategy(code)` 跳转。
+
+### 自定义 client
+后端路由与第 1–8 章一致时直接用 `createHttpClient`。常见差异只需改选项：
+
+| 差异 | 选项 |
+| --- | --- |
+| 路由前缀不同 | `base: '/gateway/decision'` |
+| 鉴权、租户请求头 | `headers: () => ({ Authorization: token() })`，每次请求读取 |
+| Cookie 会话 | `credentials: 'include'` |
+| 网关统一包一层，例如 `{ code, msg, data }` | `decode`：返回载荷或抛出 `HttpError(status, message, issues)` |
 
 ```ts
-await initEngine();
-const engine = {
-  ...rawEngine,
-  PROTOCOL_VERSION: rawEngine.protocolVersion(),
-  PROTOCOL_CONSTANTS: rawEngine.protocolConstants(),
-} as unknown as DecisionEngine;
+import { createHttpClient, HttpError } from '@axclogo/decision-workbench/client';
+const client = createHttpClient({
+  base: '/gateway/decision',
+  decode: async response => {
+    const body = await response.json();
+    if (body.code !== 0) throw new HttpError(body.code, body.msg, body.data?.issues);
+    return body.data;
+  },
+});
 ```
 
-Provider 启动时检查全部必需导出、比较协议版本并执行 `validateHost`；失败时显示内联错误和重试入口。`tests/mock-engine.ts` 是明确标注的 DEMO 引擎，仅供内存浏览器验收，不进入 SDK 发布包，不能替代真实引擎。
+不走 HTTP 时自行实现 client。Provider 只调用 `catalog.get` 与 `variables.definitions`，其余方法按所嵌页面实现即可，清单见 `clientRequirements`（`/core` 导出）：
+
+| 页面 | 需要的方法 |
+| --- | --- |
+| `VariablesPage` | `variables.list/get/create/update/remove/runScriptTests/log` |
+| `StrategiesPage` | `strategies.list/get/definitions/create/update/setStatus/setPriority/remove/log` |
+| `SimulationPage` | `simulation.run`、`strategies.definitions` |
+| `TraceEventsPage` | `trace.events/detail` |
+
+缺少方法时页面直接抛错并列出全部缺失项，例如 `VariablesPage 需要宿主 client 实现：variables.list、…`，不会静默显示空列表。
+
+### `DecisionProvider` 可选项
+
+| 属性 | 作用 |
+| --- | --- |
+| `queryClient` | 共享宿主的 React Query 缓存；不传时 SDK 自建 |
+| `messages` | 按问题码覆盖提示文案 |
+| `assistTransport` | 变量编辑器的 AI 辅助；不传时不显示 |
+| `pluginServices` | AI、模型、脚本插件调用的宿主服务；未提供的插件不可用 |
+| `pluginEvaluator` | 插件策略的求值器：宿主初始化 `@axclogo/eval/web` 后传入 `createPluginEvaluator(evalModule)`（来自 `@axclogo/uikit/decision-plugins`）。不传时策略只能使用条件，插件选项禁用并提示 |
+
+宿主在 SDK 之外修改了字段、事件等目录数据后，调用 `useRefreshCatalog()` 返回的函数，Provider 会重新拉取并校验目录、刷新全部 SDK 查询，无需重新挂载。
+
+### 运行时约定
+
+- 回溯中每个策略的 `trace` 是引擎产出的 AxcEval `ConditionReport`：普通策略为 `{ type: 'condition', report }`，分支策略为 `{ type: 'branches', reports }`（按顺序，仅含已求值的分支），插件策略为 `{ type: 'plugin', pre, post }`。回溯页原样交给 UIKit `StrategyExecutionReport` 展示，不在前端重新求值。
+- 策略编辑器与事件模拟通过 `GET /strategies/_definitions?event=` 一次取得同事件的完整策略，用于执行顺序与整体校验。
+- `adaptDecisionEngine` 检查引擎导出与协议版本；Provider 启动时比较宿主目录的协议版本并执行 `validateHost`；失败时显示内联错误和重试入口。SDK 的页面只通过引擎会话访问引擎：会话把引擎的异常（例如未写完的草稿）转为 `engineFailure` 问题，页面不会因此崩溃。
 
 ## 10. 字段、事件、实时接入与命中日志
 
@@ -468,11 +539,11 @@ Content-Type: application/json
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `eventCode` | 是 | 已保存的事件编码 |
-| `eventRecord` | 是 | 扁平 JSON 对象，按事件目录校验字段与类型 |
+| `eventRecord` | 是 | 扁平 JSON 对象（不超过 64 KiB）；参考宿主不按目录校验字段类型 |
 | `decidedAt` | 否 | 缺省为服务器当前 UTC 时间；响应与 trace 统一使用 UTC RFC 3339 |
 | `includeDraft` | 否 | 默认 `false`；`true` 时把 draft 状态改为 trial 再编译，快照保留改后状态 |
 
-接入服务端校验事件记录，调用轻量模拟计算模块准备变量快照，再执行决策。`includeDraft = false` 时仅执行 `online` 策略；`includeDraft = true` 时同时包含 draft 与 trial 策略，并将 draft 按模拟试跑语义作为 trial 编译。成功返回 `200` 和完整 `TraceDetail`，形状与 `POST /api/simulation` 一致，并持久化事件、逐策略结果与命中日志。宿主生成 `sim-<uuid>` 形式的 `eventId`，同一事件结果可通过 `/api/trace/events/{eventId}` 回溯。
+接入服务端校验请求形状，调用轻量模拟计算模块准备变量快照，再执行决策。`includeDraft = false` 时执行 `trial` 与 `online` 策略；`includeDraft = true` 时另把 draft 策略按模拟试跑语义作为 trial 编译并执行。`trial` 命中记为 `trialHit`。成功返回 `200` 和完整 `TraceDetail`，形状与 `POST /api/simulation` 一致，并持久化事件、逐策略结果与命中日志。宿主生成 `sim-<uuid>` 形式的 `eventId`，同一事件结果可通过 `/api/trace/events/{eventId}` 回溯。
 
 ```json
 {
@@ -492,7 +563,7 @@ Content-Type: application/json
 
 （`result.strategies`、`result.variables` 等为缩写，实际返回完整执行结果。）
 
-模拟计算只提供可重复、进程内或 SQLite 保存的轻量变量快照，不依赖 Flink/Redis。它不表示真实窗口状态，也不保证分布式语义。请求不合法或事件不存在返回 `422`。事件、实时变量状态与 trace 在同一事务中提交，避免出现“已决策但无记录”；命中日志从事后 trace 投影查询。
+模拟计算只提供可重复、进程内或 SQLite 保存的轻量变量快照，不依赖 Flink/Redis。它不表示真实窗口状态，也不保证分布式语义。请求不合法或事件不存在返回 `422`；计算期间目录或变量定义被修改返回 `409`（`staleData`，重试即可）。事件、实时变量状态与 trace 在同一事务中提交，避免出现“已决策但无记录”；命中日志从事后 trace 投影查询。
 
 ### 10.4 策略命中日志
 
@@ -520,5 +591,5 @@ GET /api/strategies/{code}/hits
 }
 ```
 
-行结构固定为 `StrategyHit = { eventId, eventCode, decidedAt, decision, conclusion, branch, outputs }`，不含策略编码、来源或不完整标记。`branch` 为分支策略命中的零基分支序号；普通策略为 `null`，Else 分支为 `"else"`。`outputs` 为该策略命中输出的完整对象。仅返回 `hit` / `trialHit`，未命中、报错、跳过和频控跳过不进入该列表，但仍保存在完整 trace 中。最终事件等级与条件树需进入 `/api/trace/events/{eventId}` 查看。策略不存在返回 `404`。
+行结构固定为 `StrategyHit = { eventId, eventCode, decidedAt, decision, conclusion, branch, outputs }`，不含策略编码、来源或不完整标记。`branch` 为分支策略命中的零基分支序号；普通策略为 `null`，Else 分支为 `"else"`。`decision` 是该事件的最终决策等级；该策略自身的输出在 `outputs`（其中 `outputs.decision` 为这条策略给出的等级）。仅返回 `hit` / `trialHit`，未命中、报错、跳过和频控跳过不进入该列表，但仍保存在完整 trace 中。条件树需进入 `/api/trace/events/{eventId}` 查看。策略不存在返回 `404`。
 

@@ -46,4 +46,55 @@ describe('createHttpClient', () => {
     expect(error).toBeInstanceOf(HttpError);
     await expect(client.variables.remove('x')).resolves.toBeUndefined();
   });
+  it('serializes query filters and request headers', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => jsonResponse({ items: [], total: 0, page: 1, pageSize: 20 }));
+    const client = createHttpClient({ base: '/api/', fetch: fetch as typeof globalThis.fetch, headers: () => ({ Authorization: 'Bearer token' }) });
+    await client.strategies.list({ page: 1, pageSize: 20, status: 'online' });
+    expect(fetch.mock.calls[0][0]).toBe('/api/strategies?page=1&pageSize=20&status=online');
+    expect(fetch.mock.calls[0][1]?.headers).toMatchObject({ Authorization: 'Bearer token' });
+  });
+  it('keeps false filters and handles 204', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => jsonResponse(null, 204));
+    const client = createHttpClient({ fetch: fetch as typeof globalThis.fetch });
+    await client.trace.events({ page: 1, pageSize: 20, hit: false, from: 'a', to: 'b' });
+    expect(fetch.mock.calls[0][0]).toContain('hit=false');
+    await expect(client.variables.remove('code')).resolves.toBeUndefined();
+    expect(fetch.mock.calls[1][1]?.method).toBe('DELETE');
+  });
+  it('rejects malformed error envelopes without inventing server details', async () => {
+    const client = createHttpClient({ fetch: vi.fn(async () => jsonResponse({ unexpected: true }, 500)) as typeof globalThis.fetch });
+    await expect(client.catalog.get()).rejects.toMatchObject({ status: 500, message: 'HTTP 500' });
+  });
+  it('throws HttpError with server issues', async () => {
+    const issues = [{ code: 'required', path: ['name'], params: {} }];
+    const client = createHttpClient({ fetch: vi.fn<typeof globalThis.fetch>(async () => jsonResponse({ error: 'invalid', issues }, 422)) as typeof globalThis.fetch });
+    await expect(client.variables.create({} as never)).rejects.toMatchObject({ name: 'HttpError', status: 422, message: 'invalid', issues });
+    await expect(client.variables.create({} as never)).rejects.toBeInstanceOf(HttpError);
+  });
+  it('lets a gateway that wraps payloads replace only the decoder', async () => {
+    // e.g. a platform gateway answering `{ code, msg, data }` with HTTP 200 for business errors.
+    const issues = [{ code: 'required', path: ['name'], params: {} }];
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(jsonResponse({ code: 0, msg: 'ok', data: { protocolVersion: 1, host: {} } }))
+      .mockResolvedValueOnce(jsonResponse({ code: 422, msg: '名称必填', data: { issues } }));
+    const client = createHttpClient({
+      fetch,
+      decode: async response => {
+        const body = await response.json() as { code: number; msg: string; data: { issues?: typeof issues } };
+        if (body.code !== 0) throw new HttpError(body.code, body.msg, body.data.issues);
+        return body.data;
+      },
+    });
+    await expect(client.catalog.get()).resolves.toEqual({ protocolVersion: 1, host: {} });
+    await expect(client.variables.create({} as never)).rejects.toMatchObject({ status: 422, message: '名称必填', issues });
+  });
+
+  it('forwards cancellation signals to fetch', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({}), { status: 200 }));
+    const client = createHttpClient({ fetch: fetchMock });
+    const signal = AbortSignal.abort();
+    await client.simulation.run({} as never, signal);
+    await client.variables.runScriptTests({} as never, signal);
+    expect(fetchMock.mock.calls.map(call => call[1]?.signal)).toEqual([signal, signal]);
+  });
 });

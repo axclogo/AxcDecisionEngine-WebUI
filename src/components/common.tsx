@@ -1,25 +1,52 @@
-import { cloneElement, isValidElement, useEffect, useId, useRef, useState, type CSSProperties, type ReactElement, type ReactNode } from 'react';
+import { cloneElement, isValidElement, useEffect, useId, useRef, useState, type ComponentProps, type CSSProperties, type ReactElement, type ReactNode } from 'react';
 import { Banner, Button, DatePicker, Input, InputNumber, Select, Tag, TextArea, Tooltip, Typography } from '@douyinfe/semi-ui';
+import { IconInfoCircle } from '@douyinfe/semi-icons';
 import { JsonEditor, type JsonContent, type JsonValue } from '@axclogo/uikit/json-editor';
 import type { Issue, IssuePath } from '../core/protocol';
 import { formatIssue, issueAt } from '../core/issues';
 import { useIssueMessages } from '../provider';
 import { TIME_UNIT_LABELS } from '../core/variable';
-import type { Duration, TimeUnit } from '../core/protocol';
+import type { LogEntry, Paged, TimeUnit } from '../core/protocol';
+import { formatHostDateTime } from '../core/time';
 import '@axclogo/uikit/json-editor/styles.css';
 
 /** Semi controls that take `size` and `validateStatus`; other children are passed through untouched. */
 const SIZED_CONTROLS: readonly unknown[] = [Input, InputNumber, Select, TextArea, DatePicker];
 
-/** Decorates a Semi control with the small editor size and the error status unless the caller set them. */
-export function decorateControl(children: ReactNode, invalid: boolean, extra: Record<string, unknown> = {}): ReactNode {
+/** Placeholder that tells the user what to enter, derived from the field label. */
+function placeholderFor(type: unknown, label: string | undefined): string | undefined {
+  if (!label) return undefined;
+  if (type === Select || type === DatePicker) return `请选择${label}`;
+  if (type === Input || type === InputNumber || type === TextArea) return `请输入${label}`;
+  return undefined;
+}
+
+/**
+ * Decorates a Semi control with the small editor size, the error status and a label-derived placeholder,
+ * unless the caller set them.
+ */
+export function decorateControl(children: ReactNode, invalid: boolean, extra: Record<string, unknown> = {}, label?: string): ReactNode {
   if (!isValidElement(children) || typeof children.type === 'string') return children;
   const props = children.props as Record<string, unknown>;
   const semi = SIZED_CONTROLS.includes(children.type);
   return cloneElement(children as ReactElement<Record<string, unknown>>, {
     ...extra,
-    ...(semi ? { size: props.size ?? 'small', validateStatus: props.validateStatus ?? (invalid ? 'error' : undefined) } : {}),
+    ...(semi ? {
+      size: props.size ?? 'small',
+      validateStatus: props.validateStatus ?? (invalid ? 'error' : undefined),
+      placeholder: props.placeholder ?? placeholderFor(children.type, label),
+    } : {}),
   });
+}
+
+/** Info icon whose tooltip explains a field; the text also describes the control for assistive technology. */
+export function InfoTip({ content, id }: { content: ReactNode; id?: string }) {
+  return <>
+    <Tooltip content={<div className="axc-info-content">{content}</div>} position="top">
+      <span className="axc-info" tabIndex={0} role="img" aria-label="说明"><IconInfoCircle size="small" aria-hidden /></span>
+    </Tooltip>
+    {id && <span id={id} className="axc-visually-hidden">{content}</span>}
+  </>;
 }
 
 /**
@@ -38,7 +65,7 @@ export function ErrorTip({ message, errorId, children }: { message?: ReactNode; 
   </Tooltip>;
 }
 
-export function FieldRow({ label, required, path, issues = [], hint, invalid: invalidProp, children }: { label: string; required?: boolean; path?: IssuePath; issues?: Issue[]; hint?: ReactNode; invalid?: boolean; children: ReactNode }) {
+export function FieldRow({ label, required, path, issues = [], hint, invalid: invalidProp, stacked = false, extra, children }: { label: string; required?: boolean; path?: IssuePath; issues?: Issue[]; hint?: ReactNode; invalid?: boolean; /** Label above a full-width control, for wide editors such as conditions. */ stacked?: boolean; /** Content at the end of the label line, such as a help button. */ extra?: ReactNode; children: ReactNode }) {
   const messages = useIssueMessages();
   const id = useId();
   const errorId = `${id}-error`;
@@ -53,14 +80,13 @@ export function FieldRow({ label, required, path, issues = [], hint, invalid: in
       'aria-invalid': invalid || undefined,
       'aria-required': required || undefined,
       'aria-describedby': describedBy,
-    })
+    }, label)
     : children;
   const message = matched.length > 0 ? matched.map((issue, i) => <div key={i}>{formatIssue(issue, messages)}</div>) : undefined;
-  return <div className="axc-field-row">
-    <span className="axc-field-label" id={id}>{required && <span className="axc-decision-required" aria-hidden="true">*</span>}{label}</span>
+  return <div className={stacked ? 'axc-field-row axc-field-row-stacked' : 'axc-field-row'}>
+    <span className="axc-field-label"><span id={id}>{required && <span className="axc-decision-required" aria-hidden="true">*</span>}{label}</span>{hint && <InfoTip content={hint} id={hintId} />}{extra && <span className="axc-field-extra">{extra}</span>}</span>
     <div className="axc-field-control" role="group" aria-labelledby={id} aria-invalid={invalid || undefined} aria-describedby={describedBy}>
       <ErrorTip message={message} errorId={errorId}>{control}</ErrorTip>
-      {hint && <div className="axc-hint" id={hintId}>{hint}</div>}
     </div>
   </div>;
 }
@@ -81,10 +107,11 @@ export function ErrorMessage({ error }: { error: unknown }) {
   return <Notice type="danger">{String(error instanceof Error ? error.message : error)}</Notice>;
 }
 
-export function DurationInput({ value, onChange, countMin = 1, countMax, units, disabled }: { value?: Duration | null; onChange: (value: Duration) => void; countMin?: number; countMax?: number; units?: TimeUnit[]; disabled?: boolean }) {
-  return <span className="axc-inline"><InputNumber size="small" style={{ width: 96 }} aria-label="数量" value={value?.count ?? 1} min={countMin} max={countMax} disabled={disabled} onChange={count => onChange({ count: Number(count), unit: value?.unit ?? 'day' })} /><Select size="small" style={{ width: 96 }} aria-label="单位" value={value?.unit ?? 'day'} optionList={(units ?? Object.keys(TIME_UNIT_LABELS) as TimeUnit[]).map(unit => ({ value: unit, label: TIME_UNIT_LABELS[unit] }))} disabled={disabled} onChange={unit => onChange({ count: value?.count ?? 1, unit: unit as TimeUnit })} /></span>;
+/** A count and a unit chosen from `units` (the first unit when there is no value yet). */
+export function DurationInput<U extends TimeUnit>({ value, onChange, countMin = 1, countMax, units, disabled }: { value?: { count: number; unit: U } | null; onChange: (value: { count: number; unit: U }) => void; countMin?: number; countMax?: number; units: readonly U[]; disabled?: boolean }) {
+  const unit = value?.unit ?? units[0];
+  return <span className="axc-inline"><InputNumber size="small" innerButtons style={{ width: 96 }} aria-label="数量" value={value?.count ?? 1} min={countMin} max={countMax} disabled={disabled} onChange={count => onChange({ count: Number(count), unit })} /><Select size="small" style={{ width: 96 }} aria-label="单位" value={unit} optionList={units.map(item => ({ value: item, label: TIME_UNIT_LABELS[item] }))} disabled={disabled} onChange={next => onChange({ count: value?.count ?? 1, unit: next as U })} /></span>;
 }
-
 const pad = (value: number) => String(value).padStart(2, '0');
 /** Reads a `yyyy-MM-dd[THH:mm[:ss]]` wall-clock string into a Date with the same local fields. */
 function wallClockDate(value: string): Date | undefined {
@@ -124,7 +151,7 @@ export function DateTimeInput({ value, onChange, type = 'dateTime', label, place
       aria-invalid={aria['aria-invalid']}
       aria-required={aria['aria-required']}
       aria-describedby={aria['aria-describedby']}
-      aria-labelledby={labelId}
+      aria-labelledby={aria['aria-labelledby'] ?? labelId}
       onChange={date => onChange(date instanceof Date ? wallClockText(date, withTime) : '')}
     />
   </div>;
@@ -153,4 +180,26 @@ export function JsonValueEditor({ value, onChange, readOnly = false, label = 'JS
 
 export function ReadonlyJson({ value, label = 'JSON' }: { value: unknown; label?: string }) { return <JsonValueEditor value={value} readOnly label={label} />; }
 
-export { Typography, Input, InputNumber, Select, Button };
+/**
+ * Clickable cell text aligned with the column header, like a UIKit table cell: a Semi text link with button
+ * semantics instead of a padded borderless button.
+ * 与表头左对齐的可点击单元格文字：使用 Semi 文本链接并提供按钮语义，而不是带内边距的按钮。
+ */
+export function CellLink({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  const activate = (event: { stopPropagation(): void; preventDefault(): void }) => { event.stopPropagation(); event.preventDefault(); onClick(); };
+  return <Typography.Text link={{ role: 'button', tabIndex: 0, onClick: activate, onKeyDown: event => { if (event.key === 'Enter' || event.key === ' ') activate(event); } }}>{children}</Typography.Text>;
+}
+
+/** Compact number input for inline sentences in editors: small, narrow and with inner stepper buttons. */
+export function InlineNumber(props: ComponentProps<typeof InputNumber>) {
+  return <InputNumber size="small" innerButtons {...props} style={{ width: 96, ...props.style }} />;
+}
+
+const LOG_ACTIONS: Record<LogEntry['action'], string> = { create: '新建', update: '修改', remove: '删除', status: '状态', priority: '优先级' };
+/** Change log of a variable or strategy, from the host's `log` route. / 变量或策略的变更记录。 */
+export function ChangeLog({ log, timezone }: { log: { data?: Paged<LogEntry>; isLoading: boolean; error: Error | null; refetch(): unknown }; timezone: string }) {
+  if (log.isLoading) return <p role="status">加载中…</p>;
+  if (log.error) return <Notice type="danger">变更记录加载失败：{log.error.message} <Button size="small" onClick={() => void log.refetch()}>重试</Button></Notice>;
+  if (!log.data?.items.length) return <p>暂无记录。</p>;
+  return <>{log.data.items.map((entry, index) => <div key={`${entry.at}-${index}`}><Tag size="small">{LOG_ACTIONS[entry.action] ?? entry.action}</Tag> {formatHostDateTime(entry.at, timezone)} · {entry.actor} · {entry.summary}</div>)}</>;
+}
